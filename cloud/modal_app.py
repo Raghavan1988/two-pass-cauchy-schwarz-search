@@ -8,12 +8,13 @@ Runs the platform-neutral suite (tpc/bench/suite.py) on one Modal GPU and brings
     modal run cloud/modal_app.py --tier full --model Qwen/Qwen3-4B --gpu L40S --e2e --minutes 120
                                                                   a full run: real money, decide before you start it
 
-Uploaded to Modal: tpc/, tests/, traces/ and pyproject.toml. Never cache/ (captured tensors), results/ or private notes.
+Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/ (captured tensors), results/ or private notes.
 Kept on Modal: one Volume with the Hugging Face download cache (`tpc-hf-cache`), so models are fetched once.
 Brought back: results/cloud/<run id>/ on this machine. Records carry platform "modal" and the GPU's name.
 
-The versions below are the ones this repo is tested with (requirements.lock). torch 2.14 is a CUDA 13 build: it needs an
-NVIDIA driver of the 580 series or newer, which the function checks before anything else runs.
+The image installs requirements.lock, every package at its exact version (all but the Modal client, which Modal supplies), and
+the function compares the installed versions with the lock before anything runs: a difference stops the run. torch 2.14 is a
+CUDA 13 build: it needs an NVIDIA driver of the 580 series or newer, which the function also checks first.
 Modal has data-centre GPUs only (T4, L4, A10, L40S, A100, H100, ...). For a consumer RTX 4090 use cloud/runpod_bootstrap.sh.
 """
 from __future__ import annotations
@@ -28,18 +29,44 @@ import modal
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REMOTE = "/root/repo"
 SKIP = ["**/__pycache__/**", "**/*.pyc"]
-PINS = ["vllm==0.35.0", "torch==2.14.0", "triton==3.8.0", "transformers==5.25.1", "numpy==2.3.5", "httpx==0.29.0", "nvidia-ml-py==13.615.71",
-        "pytest==9.2.0"]
+OURS = ("modal",)                                                     # in the lock, but supplied by Modal inside the container
+
+
+def locked() -> list[str]:
+    """The pins of requirements.lock, read on this machine at build time and from its copy in the image inside the container."""
+    for path in (ROOT / "requirements.lock", pathlib.Path(REMOTE, "requirements.lock")):
+        if path.exists():
+            pins = [x.strip() for x in path.read_text().splitlines() if x.strip() and not x.startswith("#")]
+            return [x for x in pins if x.split("==")[0] not in OURS]
+    raise FileNotFoundError("requirements.lock")
+
+
+def differences(pins: list[str]) -> list[str]:
+    """Packages whose installed version is not the locked one."""
+    from importlib import metadata
+
+    out = []
+    for pin in pins:
+        name, want = pin.split("==")
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = "missing"
+        if have != want:
+            out.append(f"{name}: locked {want}, installed {have}")
+    return out
+
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("build-essential", "git")                            # Triton compiles a small launcher at first use
-    .uv_pip_install(*PINS)
+    .uv_pip_install(*locked())
     .env({"HF_HOME": "/hf", "TPC_PLATFORM": "modal", "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"})
     .add_local_dir(ROOT / "tpc", f"{REMOTE}/tpc", ignore=SKIP)
     .add_local_dir(ROOT / "tests", f"{REMOTE}/tests", ignore=SKIP)
     .add_local_dir(ROOT / "traces", f"{REMOTE}/traces")
     .add_local_file(ROOT / "pyproject.toml", f"{REMOTE}/pyproject.toml")
+    .add_local_file(ROOT / "requirements.lock", f"{REMOTE}/requirements.lock")
 )
 app = modal.App("tpc-bench", image=image)
 hf_cache = modal.Volume.from_name("tpc-hf-cache", create_if_missing=True)
@@ -51,6 +78,11 @@ def suite(tier: str, model: str, e2e: bool, skip: str, git_sha: str) -> dict:
 
     probe = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
     print("GPU:", probe.stdout.strip() or probe.stderr.strip(), flush=True)
+    pins = locked()
+    wrong = differences(pins)
+    print(f"environment: {len(pins) - len(wrong)} of {len(pins)} packages of requirements.lock are installed at the locked version", flush=True)
+    if wrong:
+        return {"exit_code": 3, "error": "the image does not match requirements.lock: " + "; ".join(wrong[:20]), "files": {}}
     import torch
 
     if not torch.cuda.is_available():

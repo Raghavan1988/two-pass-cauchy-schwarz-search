@@ -182,3 +182,50 @@ def test_power_source_is_read_from_the_mains_supply(tmp_path):
     mon.rows = [{"t": 1.0, "ac_online": 1}, {"t": 2.0, "ac_online": 0}, {"t": 3.0, "ac_online": 1}]
     assert mon.summary()["ac_online_min"] == 0 and mon.summary()["on_battery_samples"] == 1
     assert mon.summary(2.5, 4.0)["ac_online_min"] == 1
+
+
+def test_suite_holds_back_every_step_that_rests_on_a_failed_gate():
+    from tpc.bench.suite import NEEDS, blocked, steps
+
+    names = [n for n, _ in steps("smoke", "Qwen/Qwen3-0.6B", True)]
+    assert set(NEEDS) <= set(names) and all(set(v) <= set(names) for v in NEEDS.values())
+    assert all(names.index(need) < names.index(n) for n, v in NEEDS.items() for need in v)      # a gate always comes before what rests on it
+
+    def outcome(failing):
+        bad, ran = {}, []
+        for n in names:
+            if blocked(n, bad):
+                bad[n] = "did not run"
+            elif n in failing:
+                bad[n] = "failed"
+            else:
+                ran.append(n)
+        return ran
+
+    assert outcome(set()) == names
+    ran = outcome({"head_adversarial"})                               # the case of suite-20261228-211429-389620
+    assert not {"head_bench", "spec", "e2e"} & set(ran) and {"head_check", "head_bench_synthetic", "indexer", "retrieval"} <= set(ran)
+    assert outcome({"tests"}) == []                                   # nothing is measured on code whose tests fail
+    assert "retrieval" not in outcome({"head_check_synthetic"}) and "head_bench_synthetic" not in outcome({"head_check_synthetic"})
+
+
+def test_modal_image_installs_the_lock_file_and_checks_it():
+    import ast
+    from importlib import metadata
+
+    if not (Path(run.REPO) / "cloud" / "modal_app.py").exists():
+        pytest.skip("cloud/ is not part of this checkout (the Modal image carries tpc/, tests/ and traces/ only)")
+    src = (Path(run.REPO) / "cloud" / "modal_app.py").read_text()
+    assert ".uv_pip_install(*locked())" in src and 'f"{REMOTE}/requirements.lock"' in src and "PINS" not in src
+    tree = ast.parse(src)
+    keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("locked", "differences")
+            or isinstance(n, ast.Assign) and n.targets[0].id in ("ROOT", "REMOTE", "OURS")
+            or isinstance(n, ast.Import) and n.names[0].name == "pathlib"]
+    ns = {"__file__": str(Path(run.REPO) / "cloud" / "modal_app.py")}
+    exec(compile(ast.Module(keep, []), "modal_app", "exec"), ns)      # the two helpers without importing modal
+    pins = ns["locked"]()
+    lock = [x for x in (Path(run.REPO) / "requirements.lock").read_text().splitlines() if x and not x.startswith("#")]
+    assert len(pins) == len(lock) - 1 and not any(p.startswith("modal==") for p in pins)
+    assert {"torch==2.14.0", "vllm==0.35.0", "triton==3.8.0"} <= set(pins)
+    assert ns["differences"]([f"pytest=={metadata.version('pytest')}"]) == []
+    assert ns["differences"](["pytest==0.0.1", "no-such-package-tpc==1"])[1].endswith("installed missing")

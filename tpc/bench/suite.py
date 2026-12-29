@@ -46,6 +46,22 @@ def steps(tier: str, model: str | None, e2e: bool) -> list[tuple[str, list[str]]
     return out
 
 
+# A step runs only when the steps it rests on passed. Timings rest on the correctness gate of their path, and everything rests
+# on the tests: a speed number behind a failed gate is worthless (AGENTS.md, hard rule 1).
+NEEDS = {"head_check_synthetic": ("tests",), "head_bench_synthetic": ("head_check_synthetic",),
+         "states": ("tests",), "head_check": ("states",), "head_adversarial": ("states",),
+         "head_bench": ("head_check", "head_adversarial"), "spec": ("head_check", "head_adversarial"),
+         "indexer": ("tests",), "retrieval": ("head_check_synthetic",), "e2e": ("head_check", "head_adversarial")}
+
+
+def blocked(name: str, bad: dict) -> str | None:
+    """Why `name` must not run: the first step it rests on that failed or was itself held back. None when it may run."""
+    for need in NEEDS.get(name, ()):
+        if need in bad:
+            return f"{need} {bad[need]}"
+    return None
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--tier", choices=("smoke", "full"), default="smoke")
@@ -60,9 +76,19 @@ def main() -> None:
     logs.mkdir(parents=True)
     env = environment()
     print(f"{sid}: {env.get('gpu_name')} ({env['platform']}), driver {env.get('driver')}, torch {env['torch']}", flush=True)
-    skip, failed = set(filter(None, a.skip.split(","))), []
+    skip, failed, bad, held = set(filter(None, a.skip.split(","))), [], {}, []
     for name, cmd in steps(a.tier, a.model, a.e2e):
         if name in skip:
+            if any(name in v for v in NEEDS.values()):
+                print(f"\n=== {name}: left out with --skip. The steps that rest on it run WITHOUT this check from this run.", flush=True)
+            continue
+        why = blocked(name, bad)
+        if why:
+            bad[name] = "did not run"
+            held.append(name)
+            append(RESULTS / "suite.jsonl", {"run_id": sid, "kind": "suite", "tier": a.tier, "model": a.model, "step": name, "exit_code": None,
+                                             "skipped_because": why, "seconds": 0.0, **env})
+            print(f"\n=== {name}: NOT RUN, because {why}", flush=True)
             continue
         print(f"\n=== {name}: {' '.join(cmd[1:])}", flush=True)
         t0 = time.time()
@@ -77,7 +103,9 @@ def main() -> None:
         print(f"=== {name}: {'ok' if code == 0 else f'FAILED (exit {code})'} in {time.time() - t0:.0f} s", flush=True)
         if code:
             failed.append(name)
-    print(f"\n{sid}: " + ("all steps passed" if not failed else "FAILED: " + ", ".join(failed)))
+            bad[name] = "failed"
+    print(f"\n{sid}: " + ("all steps passed" if not failed else "FAILED: " + ", ".join(failed)
+                          + ("; NOT RUN because of that: " + ", ".join(held) if held else "")))
     sys.exit(bool(failed))
 
 
