@@ -418,3 +418,85 @@ Checks:
 
 Not rerun: the synthetic indexer study. The fix changes only rows with a mask or a non-finite bound, and that study
 has neither, but this was reasoned, not measured again at full size (the smoke-size study passed its gate).
+
+## 2026-12-29 — Qwen and DeepSeek indexer comparison
+
+Checked the synthetic joint+rescore records in `indexer-20261228-205238-e754ec` and documented the
+comparison in `docs/QWEN_VS_DEEPSEEK.md`. At 32,768 keys, modeled INT4 traffic was 0.39–0.52× for
+Qwen BF16 and 1.49–1.61× for DeepSeek FP8. Paired real captures are the next test. No new benchmark ran.
+
+## 2026-12-29 — crash at 12:31: a lid-close suspend during the GSM8K held-out series
+
+The laptop froze and was restarted by hand at 12:34. Cause, from the system journal of the previous boot (system
+data, not in `results/`):
+
+- 12:31:24 the lid switch reported "closed" for 3 s and logind started a suspend (its default, on mains too).
+- 12:31:25 the NVIDIA suspend step started while vLLM held the GPU. By 12:31:29 the kernel was out of memory (31.6 GB
+  of RAM and 2 GB of swap, both full) and killed VS Code and Slack processes.
+- 12:31:31 Xid 120 (a fault in the GPU's firmware). 12:32:27 a kernel fault in `nvidia_modeset` on the resume path
+  and Xid 154 (GPU reset required). The display was dead from then on.
+
+The laptop was on mains, so this was not the power cord. The journal since 2026-12-05 has 22 lid closes, 4 of them
+12 s or shorter (0 s, 1 s, 3 s, 12 s), so the lid switch may fire on its own. That is a guess: the log cannot tell a
+glitch from a hand.
+
+**Cut short:**
+
+- Series `e2e-20261229-103726-06a727` (GSM8K held-out, 1,119 requests, four arms, three rounds): 10 of 12 runs are
+  recorded, all valid and on mains. Missing from the third round (round 2 in the records): stock, whose run
+  `e2e-stock-20261229-122435-e5dcf8` was in flight (its raw directory holds 21,750 step lines and no record, so it
+  counts for nothing), and two-pass, which never started. Stock and two-pass have two runs each, both INT4 arms three.
+- The Modal app `tpc-jobs` (retrieval at 1,048,576 passages, started from the `certified-rotation` worktree at 12:25)
+  stopped at 12:34 when its client vanished. Its log ends at 614,912 passages embedded. No record came back.
+
+**Intact:** the SVAMP series `e2e-20261229-090746-fc9bd7` (12 timed runs and 3 verify runs); every line of the result
+files written today parses; the uncommitted code in the main checkout and in the worktree compiles; `git fsck` is
+clean. The series was unpinned, so no clock was left locked. After the restart the GPU reports no error.
+
+Not done in this session: no run was repeated and nothing was committed. Open: hold a lid and sleep inhibitor for the
+length of every timed run (`systemd-inhibit --what=handle-lid-switch:sleep` works here without sudo), and start long
+Modal runs detached so that they outlive the laptop.
+
+## 2026-12-29 — after the crash: sleep inhibitor, the two missing GSM8K runs, the Modal retrieval run again
+
+**Sleep inhibitor** (`awake` in `tpc/bench/common.py`, held inside `gpu_lock`): one helper process holds a logind
+inhibitor (lid switch, sleep, idle) and a GNOME session inhibitor (suspend, idle), neither needing root, and lets go
+when the benchmark's process ends, a kill included. 5 new tests (`tests/test_awake.py`); `python -m pytest -q`: 297
+passed, 3 skipped. Not tested with a real lid close: that both inhibitors are listed while a run holds the lock was
+checked, the lid was not touched.
+
+**Gate before the timed runs:** `headcheck-20261229-125934-845345`, GATE PASS, 0 prune errors, 0 invalid ids on
+14,386 captured states.
+
+**The two missing runs**, as their own series `e2e-20261229-125942-6dd267` (GSM8K held-out, 1,119 requests, up to 512
+tokens, one round, on mains, clock not locked), captured requests, laptop GPU:
+
+- `e2e-stock-20261229-125942-9a769b`: valid, 1,023 of 1,119 correct, TPOT p50 17.281 ms.
+- `e2e-two-pass-20261229-131054-a82610`: valid, 1,025 of 1,119 correct, TPOT p50 16.334 ms, every token from the
+  two-pass head, 0 fallback steps.
+
+With series `e2e-20261229-103726-06a727` every head now has three runs: stock 1,026, 1,016, 1,023; two-pass 1,022,
+1,020, 1,025; Marlin INT4 1,005, 1,006, 1,009; calibrated INT4 1,017, 1,018, 1,012. The plain INT4 runs lie below
+every stock and two-pass run; the calibrated ones overlap with stock. No significance test was run over the three
+rounds. Differences from the first ten runs: after a restart, a separate invocation with two arms, and started from
+the `certified-rotation` worktree with `PYTHONSAFEPATH=1 PYTHONPATH=<main checkout>` (the session's directory had
+moved there); all `tpc` code, the results and the cache were those of the main checkout.
+
+**Modal retrieval run** (`results/cloud/modal-retrieval-l40s-20261229-125416/`, in the `certified-rotation` worktree;
+L40S, 996 s on the client's clock; the user asked for the restart). Captured embeddings: 1,048,576 BEIR Natural
+Questions passages, all-mpnet-base-v2, 768 dimensions. Every step: GATE PASS against the full native scan.
+
+- Work (`retrieval-20261229-210423-9ec623`, 256 questions): exact 256 of 256 in all 12 settings, no fallbacks. Share
+  of passages needing a native score, `seeded`, mean (p95): 4 bits 0.001% (0.003%) for top-1, 0.010% (0.031%) for
+  top-10, 0.121% (0.329%) for top-100; 3 bits 0.008%, 0.127%, 1.402%. `interval` at 3 bits and top-100: 50.3%.
+- Kernel time, top-1, against `F.linear` + `argmax` on the BF16 corpus, CUDA graphs, 3 rounds: 524,288 rows 313.6 µs
+  against 1,171.8 µs (3.74×) at batch 1 and 332.3 against 1,255.0 (3.78×) at batch 16
+  (`retrieval-20261229-210742-f5b884`); 1,048,576 rows 620.2 against 2,322.5 (3.74×) and 658.6 against 2,488.5
+  (3.78×) (`retrieval-20261229-210839-7a8d40`). The baseline is PyTorch's matmul, not a tuned search library.
+- Certified rotation (`rotation-20261229-210936-9df705`, fitted on 2,428 questions, 512 others searched): turned axes
+  with a plan of 2 bits on average re-score 10.5 passages on average against 14.6 for 4 bits everywhere, at 0.56× the
+  modelled bytes. Turned with 3 bits everywhere: 104.1 against 105.0 unturned (no gain). Turned with 2 bits everywhere:
+  39,039 (a loss). Counts and modelled bytes, not time: there is no kernel for mixed widths.
+
+`cloud/modal_jobs.py` now also writes each result to the Volume and has a `fetch` entry point, so a job started with
+`--detach` survives its client; `fetch` was tried on this run and returned identical files. Nothing was committed.
