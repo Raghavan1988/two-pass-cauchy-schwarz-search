@@ -14,9 +14,12 @@ answer possible without scoring every key at full precision.
     DSA (DeepSeek)   one key per token, 64 heads of 128 dimensions, top 2048. Head weights are a plain linear output, so they
                      can be NEGATIVE. Keys are FP8 E4M3 with one power-of-two scale per key (the gain). Read from the
                      DeepSeek-V3.2-Exp reference code on 2026-12-28 (inference/model.py, kernel.py, config_671B_v3.2.json).
-    QSA (Qwen)       one key per block of tokens, a few query heads sharing one key, top 512 (or 2048) blocks, keys in BF16 or
-                     in FP8 E4M3 without scales. Head count, key width and budget come from the model config. The score
-                     formula and the head count of 4 are NOT verified against source: the scoring kernels were not read.
+    QSA (Qwen)       one key per block of tokens, a few query heads sharing one key, top 512 (or 2048) blocks. The score is
+                     the plain sum over heads of relu(q_h . k), accumulated in FP32, with no head weights; keys are BF16 by
+                     default and FP8 E4M3 without scales as an option. Read from the Triton kernel in vLLM 0.35.0
+                     (models/qwen4_exp/nvidia/ops/qsa_indexer.py) on 2026-12-28. Head count, key width and budget come
+                     from the model config: the 4 heads of the presets were not checked against one.
+                     `qsa-bf16` is the default key format, `qsa` the FP8 option.
 
 Native arithmetic for this prototype: products and sums in FP64 in a fixed tree, result rounded to FP32, ties to the lower
 id (tpc/arith.py). It is an FP64 oracle, not the arithmetic of any serving backend: matching a backend bit for bit means
