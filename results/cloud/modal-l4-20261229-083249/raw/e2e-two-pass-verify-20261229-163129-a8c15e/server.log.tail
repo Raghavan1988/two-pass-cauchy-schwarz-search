@@ -1,0 +1,60 @@
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/chat/completions/render, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/messages/render, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/completions/render, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/responses/render, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/chat/completions/derender, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /v1/completions/derender, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /inference/v1/generate, Methods: POST (disabled)
+(APIServer pid=702) INFO 12-29 16:32:40 [launcher.py:199] Route: /inference/v1/abort_requests, Methods: POST (disabled)
+INFO:     Started server process [702]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     127.0.0.1:59055 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55654 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48050 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38499 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(EngineCore pid=727) INFO 12-29 16:32:42 [tpc_head_plugin.py:153] two-pass head fallback: reqs 1, logits (1,), temperature [1.], processing [ True]
+INFO:     127.0.0.1:55443 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35291 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:49565 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34242 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:57019 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:49565 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35291 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:57019 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34242 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:57019 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:49565 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34242 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35291 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:57019 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:49565 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35291 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:34242 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(EngineCore pid=727) INFO 12-29 16:32:44 [tpc_head_plugin.py:153] two-pass head fallback: reqs 1, logits (1,), temperature [1.], processing [ True]
+INFO:     127.0.0.1:61803 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(EngineCore pid=727) INFO 12-29 16:32:45 [core.py:1749] [shutdown] EngineCore: trigger received signal=SIGINT
+(APIServer pid=702) INFO 12-29 16:32:45 [launcher.py:263] [shutdown] API server: shutdown triggered
+(APIServer pid=702) INFO 12-29 16:32:45 [launcher.py:276] [shutdown] API server: stopping engine client mode=abort timeout=0s
+(EngineCore pid=727) INFO 12-29 16:32:45 [core.py:1962] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=727) INFO 12-29 16:32:45 [core.py:1993] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=727) INFO 12-29 16:32:45 [core.py:1797] [shutdown] EngineCore: exiting busy loop
+(APIServer pid=702) INFO 12-29 16:32:45 [core_client.py:832] [shutdown] MPClient: start timeout=0s
+(APIServer pid=702) INFO 12-29 16:32:45 [core_client.py:834] [shutdown] MPClient: stopping engine manager
+(APIServer pid=702) INFO 12-29 16:32:45 [utils.py:741] [shutdown] Process manager: send sigterm to process EngineCore
+(APIServer pid=702) WARNING 12-29 16:32:45 [utils.py:761] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=702) WARNING 12-29 16:32:45 [utils.py:766] [shutdown] Process manager: force killing remaining process EngineCore pid 727
+(APIServer pid=702) INFO 12-29 16:32:45 [core_client.py:836] [shutdown] MPClient: engine manager stopped
+(APIServer pid=702) INFO 12-29 16:32:45 [core_client.py:837] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=702) INFO 12-29 16:32:45 [core_client.py:839] [shutdown] MPClient: complete
+(APIServer pid=702) INFO 12-29 16:32:45 [launcher.py:285] [shutdown] API server: engine client stopped
+(APIServer pid=702) INFO 12-29 16:32:45 [launcher.py:288] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=702) INFO 12-29 16:32:45 [launcher.py:311] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+/usr/local/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '

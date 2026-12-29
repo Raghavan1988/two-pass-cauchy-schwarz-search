@@ -1,0 +1,20 @@
+M=1  r0 bf16            279.2 us    1660 MHz 52 C   72.2 W
+M=1  r0 two-pass         42.7 us    1748 MHz 56 C   72.3 W
+M=1  per call bf16         p50   288.8  p95   314.4  p99   333.8  max   341.0 us   same token as bf16 50/50
+M=1  per call two-pass     p50    51.2  p95    78.8  p99    98.3  max   119.8 us   same token as bf16 50/50
+M=8  r0 bf16            288.6 us    1804 MHz 54 C   71.8 W
+M=8  r0 two-pass         45.8 us    1654 MHz 59 C   71.9 W
+M=8  per call bf16         p50   295.9  p95   303.1  p99   306.2  max   316.4 us   same token as bf16 400/400
+M=8  per call two-pass     p50    46.1  p95    55.3  p99    60.4  max    70.7 us   same token as bf16 400/400
+
+headbench-20261229-162321-b0e856  NVIDIA L4 (modal)  head 32768 x 1024  synthetic head 32768x1024, seed 0
+first pass reads 0.018 GB, the BF16 head 0.067 GB
+ M impl           us/call     range over rounds   vs bf16     saved   per call p50 / p95 / p99 (us)   same token
+ 1 bf16             279.2        [279.2, 279.2]     1.00x      0.0     288.8 /   314.4 /   333.8   50/50
+ 1 two-pass          42.7          [42.7, 42.7]     6.53x    236.5      51.2 /    78.8 /    98.3   50/50
+ 8 bf16             288.6        [288.6, 288.6]     1.00x      0.0     295.9 /   303.1 /   306.2   400/400
+ 8 two-pass          45.8          [45.8, 45.8]     6.29x    242.7      46.1 /    55.3 /    60.4   400/400
+graphics clock 1654 to 1804 MHz (not locked), highest temperature 59 C
+SYNTHETIC head and states: this checks the plumbing and says nothing about a real model.
+us/call is the median over rounds. marlin-fp8 and marlin-int4 are approximate heads: they may pick another token.
+22 s

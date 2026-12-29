@@ -1,0 +1,6 @@
+headcheck-20261229-162419-46709b: 2011 rows from Qwen/Qwen3-0.6B, 16 questions of gsm8k_200.jsonl, greedy, up to 128 new tokens
+  prune errors 0, invalid ids 0
+  other scorers of the same formula: cuBLAS FP32->BF16 0 rows differ, torch BF16 head 0, tree-sum reference 0 of 64
+  rescored 16-token blocks per row: mean 19.7 of 9496 (0.207%), p50/p90/p99/max 4/42/286/1533
+  first pass reads 0.085 GB instead of 0.311 GB
+GATE PASS

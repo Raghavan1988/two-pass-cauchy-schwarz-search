@@ -1,0 +1,1 @@
+Qwen/Qwen3-0.6B, 16 questions of gsm8k_200.jsonl, greedy, up to 128 new tokens: (2011, 1024) states, head (151936, 1024) torch.bfloat16; unpadded argmax equals the generated token at 99.25% of positions
