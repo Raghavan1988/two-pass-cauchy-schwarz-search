@@ -229,3 +229,33 @@ def test_modal_image_installs_the_lock_file_and_checks_it():
     assert {"torch==2.14.0", "vllm==0.35.0", "triton==3.8.0"} <= set(pins)
     assert ns["differences"]([f"pytest=={metadata.version('pytest')}"]) == []
     assert ns["differences"](["pytest==0.0.1", "no-such-package-tpc==1"])[1].endswith("installed missing")
+
+
+def test_gptq_keeps_the_layout_and_changes_the_scores_less_than_rounding():
+    import torch
+
+    from tpc.bench.int4_gptq import GROUP, QMAX, QMIN, gptq, nearest, scales
+
+    g = torch.Generator().manual_seed(4)
+    mix = torch.randn(2 * GROUP, 2 * GROUP, generator=g) * torch.linspace(3, 0.05, 2 * GROUP)       # hidden states with a few strong directions
+    x = (torch.randn(1500, 2 * GROUP, generator=g) @ mix).to(torch.bfloat16)
+    fit, test = x[:1000], x[1000:].float()
+    w = torch.randn(200, 2 * GROUP, generator=g).to(torch.bfloat16)
+    s = scales(w)
+    assert s.shape == (200, 2) and s.dtype == torch.bfloat16
+    rtn, cal = nearest(w, s), gptq(w, s, fit)
+    for q in (rtn, cal):
+        assert q.shape == w.shape and bool((q == q.round()).all()) and int(q.min()) >= QMIN and int(q.max()) <= QMAX
+    rep, ref = s.float().repeat_interleave(GROUP, 1), test @ w.float().T
+    err = lambda q: float((test @ (q * rep).T - ref).square().mean())                              # noqa: E731
+    assert err(cal) < 0.5 * err(rtn)                                 # on states it was not fitted on
+
+
+def test_svamp_trace_has_the_request_format_of_the_gsm8k_traces():
+    import json
+
+    rows = [json.loads(x) for x in (Path(run.REPO) / "traces" / "svamp_1000.jsonl").read_text().splitlines()]
+    ref = json.loads((Path(run.REPO) / "traces" / "gsm8k_heldout.jsonl").read_text().splitlines()[0])
+    assert len(rows) == 1000 == len({r["id"] for r in rows}) and all(set(r) == set(ref) for r in rows)
+    assert all(r["messages"][0]["content"].startswith(ref["messages"][0]["content"][:60]) and float(r["gold"]) >= 0 for r in rows)
+    assert score.correct("so 3 + 4.\nAnswer: 7", rows[0]["gold"]) is (float(rows[0]["gold"]) == 7)

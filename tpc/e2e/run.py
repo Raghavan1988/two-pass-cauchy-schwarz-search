@@ -8,6 +8,9 @@ End-to-end latency and answer accuracy of vLLM 0.35.0 with different output head
   marlin-int4   the same with TPC_HEAD=marlin-int4 COMPARISON ARM, NOT EXACT: vLLM's Marlin INT4 GEMM over a round-to-nearest
                                                    4-bit copy of the head, through the same plugin short cut. It may pick
                                                    another token, which is why its answers are scored
+  marlin-int4-gptq  the same kernel over a CALIBRATED 4-bit copy (GPTQ on captured hidden states, tpc/bench/int4_gptq.py):
+                                                   the fair INT4 baseline. Still approximate. Needs --int4 or
+                                                   cache/head_int4_gptq_<model>.pt
   bf16-direct   the same with TPC_HEAD=bf16        CONTROL: the plain BF16 matmul and argmax through the same short cut, to
                                                    separate what a kernel saves from what skipping vLLM's sampler saves
 
@@ -61,7 +64,7 @@ from tpc.e2e import score
 
 OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
-HEAD = {"stock": None, "two-pass": "1", "marlin-int4": "marlin-int4", "bf16-direct": "bf16"}       # arm -> TPC_HEAD
+HEAD = {"stock": None, "two-pass": "1", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
 PINNED = ("two-pass",)                                   # arms that promise the pinned native scorer's token: Check B gates them
 GATES = RESULTS / "e2e_replay.jsonl"
@@ -115,8 +118,11 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     raw.mkdir(parents=True)
     stats, steps, log = raw / "head_stats.json", raw / "steps.jsonl", raw / "server.log"
     head = HEAD[arm]
+    int4 = (a.int4 or REPO / "cache" / f"head_int4_gptq_{a.model.split('/')[-1].lower()}.pt") if arm == "marlin-int4-gptq" else None
+    if int4 and not Path(int4).exists():
+        raise SystemExit(f"the marlin-int4-gptq arm needs {int4}: build it with python -m tpc.bench.int4_gptq")
     with server.serving(a.model, a.port, log, head, stats, verify, steps, tuple(a.serve_args.split()) if a.serve_args else (),
-                        a.max_model_len, a.gpu_memory) as (url, startup_s):
+                        a.max_model_len, a.gpu_memory, int4) as (url, startup_s):
         client.warm_up(url, items, min(len(items), a.concurrency))
         client.close_out(url)                                        # the plugin writes its counters: all of it so far is warm-up
         warm = _stats(stats)
@@ -420,6 +426,7 @@ def main() -> None:
     p.add_argument("--arms", default="stock,two-pass", help=f"timed arms, comma separated, from {','.join(HEAD)}")
     p.add_argument("--verify", action="store_true", help="the same as --verify-arms two-pass")
     p.add_argument("--verify-arms", default="", help="arms that get one extra, untimed run with vLLM's own head alongside")
+    p.add_argument("--int4", help="the calibrated 4-bit copy for the marlin-int4-gptq arm (default: cache/head_int4_gptq_<model>.pt)")
     p.add_argument("--series")
     a = p.parse_args()
     if a.cmd == "report":

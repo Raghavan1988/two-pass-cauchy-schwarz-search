@@ -8,6 +8,9 @@ nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
   TPC_HEAD=1 (or two-pass)   the two-pass head: the same token as vLLM's own head on every checked step so far
   TPC_HEAD=marlin-int4       COMPARISON ARM, NOT EXACT: vLLM's Marlin INT4 GEMM over a round-to-nearest 4-bit copy of the head
                              (groups of 128, no calibration), then argmax. It may pick another token
+  TPC_HEAD=marlin-int4-gptq  COMPARISON ARM, NOT EXACT: the same kernel and layout over a CALIBRATED 4-bit copy (GPTQ on captured
+                             hidden states, built by tpc/bench/int4_gptq.py). TPC_HEAD_INT4=<file> names the copy. The plugin
+                             refuses a copy whose scales are not those of the served weights
   TPC_HEAD=bf16              COMPARISON ARM: the plain BF16 matmul and argmax through the same short cut past vLLM's sampler,
                              to separate what the kernel saves from what skipping the sampler saves
 
@@ -38,12 +41,12 @@ REPO = Path(__file__).resolve().parents[3]
 VLLM = "0.35.0"                   # the plugin replaces two methods of an internal class: checked against this version only
 MAX_M = 64
 EVERY = 200                       # steps between writes of the stats file in a timed run
-MODES = {"1": "two-pass", "two-pass": "two-pass", "marlin-int4": "marlin-int4", "bf16": "bf16"}
+MODES = {"1": "two-pass", "two-pass": "two-pass", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
 CASES = 64                        # mismatching steps kept for offline replay, at most
 
 
 class Baseline:
-    """A comparison head behind the same switch as the two-pass head. Measurements only: marlin-int4 is not exact."""
+    """A comparison head behind the same switch as the two-pass head. Measurements only: the marlin-int4 heads are not exact."""
 
     def __init__(self, mode: str, w):
         import types
@@ -56,10 +59,23 @@ class Baseline:
             self.fn, self.bytes_read = (lambda x: torch.nn.functional.linear(x, w).float().argmax(-1)), w.numel() * 2
             return
         from vllm.model_executor.layers.quantization.utils.marlin_utils import apply_gptq_marlin_linear
-        from vllm.model_executor.layers.quantization.utils.marlin_utils_test import marlin_quantize
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (get_weight_perm, marlin_permute_scales, marlin_quantize,
+                                                                                     marlin_weights)
         from vllm.scalar_type import scalar_types
 
-        _, q4, s4 = marlin_quantize(w.t().contiguous(), scalar_types.uint4b8, 128)
+        if mode == "marlin-int4-gptq":
+            path = os.environ.get("TPC_HEAD_INT4")
+            if not path or not Path(path).exists():
+                raise RuntimeError(f"TPC_HEAD=marlin-int4-gptq needs TPC_HEAD_INT4=<file from tpc.bench.int4_gptq>; got {path!r}")
+            d = torch.load(path, map_location="cpu")
+            g = w.reshape(n, k // 128, 128)
+            s = torch.maximum((g.amax(-1) / 7).abs(), (g.amin(-1) / -8).abs())             # the scales of THESE weights, vLLM's rule
+            if tuple(d["q"].shape) != (n, k) or not torch.equal(d["s"].to(s), s):
+                raise RuntimeError(f"{path} is not a 4-bit copy of the served head: shape or scales differ")
+            q4 = marlin_weights((d["q"].t().int() + 8).contiguous(), k, n, 4, get_weight_perm(4)).to(w.device)      # uint4b8: level + 8
+            s4 = marlin_permute_scales(s.t().contiguous(), k, n, 128).to(w.device)
+        else:
+            _, q4, s4 = marlin_quantize(w.t().contiguous(), scalar_types.uint4b8, 128)
         zp, ws = torch.empty(0, dtype=torch.int, device=w.device), torch.zeros(n * 4, dtype=torch.int, device=w.device)
         self.fn = lambda x: apply_gptq_marlin_linear(x, q4, s4, zp, ws, scalar_types.uint4b8, n, k).float().argmax(-1)
         self.bytes_read = q4.numel() * q4.element_size() + s4.numel() * s4.element_size()

@@ -19,7 +19,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PLUGIN, TIMER = REPO / "tpc" / "head" / "plugin", REPO / "tpc" / "head" / "step_timer"
-OURS = ("TPC_HEAD", "TPC_HEAD_STATS", "TPC_HEAD_VERIFY", "TPC_STEP_TIMER")
+OURS = ("TPC_HEAD", "TPC_HEAD_STATS", "TPC_HEAD_VERIFY", "TPC_STEP_TIMER", "TPC_HEAD_INT4")
 
 
 def vllm_bin() -> str:
@@ -35,7 +35,8 @@ def command(model: str, port: int, max_model_len: int = 4096, gpu_memory: float 
             "--port", str(port), "--served-model-name", "model", *extra]
 
 
-def environment(head: bool | str | None, stats: Path | None = None, verify: bool = False, steps: Path | None = None) -> dict[str, str]:
+def environment(head: bool | str | None, stats: Path | None = None, verify: bool = False, steps: Path | None = None,
+                int4: Path | str | None = None) -> dict[str, str]:
     """`head`: False or None for the stock server, True for the two-pass head, or a TPC_HEAD mode name (see the plugin)."""
     env = {k: v for k, v in os.environ.items() if k not in OURS}
     env["PYTHONPATH"] = os.pathsep.join([str(PLUGIN), str(TIMER)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
@@ -46,6 +47,8 @@ def environment(head: bool | str | None, stats: Path | None = None, verify: bool
             env["TPC_HEAD_STATS"] = str(stats)
         if verify:
             env["TPC_HEAD_VERIFY"] = "1"
+        if int4:
+            env["TPC_HEAD_INT4"] = str(int4)
     if steps:
         env["TPC_STEP_TIMER"] = str(steps)
     return env
@@ -99,14 +102,14 @@ def stop(proc: subprocess.Popen, grace_s: float = 30.0, kill_wait_s: float = 15.
 
 @contextlib.contextmanager
 def serving(model: str, port: int, log: Path, head: bool | str | None, stats: Path | None = None, verify: bool = False, steps: Path | None = None,
-            extra: tuple[str, ...] = (), max_model_len: int = 4096, gpu_memory: float = 0.85):
+            extra: tuple[str, ...] = (), max_model_len: int = 4096, gpu_memory: float = 0.85, int4: Path | str | None = None):
     """Yields (base_url, seconds to healthy). Refuses to start if something already answers on the port."""
     url = f"http://127.0.0.1:{port}"
     if healthy(url):
         raise RuntimeError(f"something already serves on {url}: choose another --port")
     cmd = command(model, port, max_model_len, gpu_memory, extra)
     with open(log, "w") as f:
-        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=environment(head, stats, verify, steps))
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=environment(head, stats, verify, steps, int4))
     try:
         yield url, wait_healthy(proc, url, log)
     finally:
