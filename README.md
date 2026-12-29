@@ -17,7 +17,7 @@ does not.
 
 ## Results at a glance
 
-Measured on 2026-12-28 on one NVIDIA GeForce RTX 4090 Laptop GPU (16 GB). "Real" means hidden states captured from
+Measured on 2026-12-28 and 2026-12-29 on one NVIDIA GeForce RTX 4090 Laptop GPU (16 GB), and on a Modal L40S where a row says so. "Real" means hidden states captured from
 Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
 
 | Application | Data | Same answer as the native scan | Result |
@@ -25,7 +25,9 @@ Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
 | Output head, kernel alone | Real | 0 errors on 14,386 states | 436–534 µs against 1,421–1,485 µs for the BF16 head: **2.8–3.4× faster** |
 | Output head inside vLLM 0.35.0 | Real requests, held-out prompts | 4 of 292,727 tokens differ from vLLM's own head; all 4 equal the pinned native scorer | Time per output token **−5.6%**, tokens per second +6.1%. Level with Marlin INT4 (within 0.3%), which lost 1.8 points of GSM8K accuracy; two-pass lost none |
 | Speculative verification step | Real | 0 wrong targets of 256 | 451–471 µs against 1,407–1,441 µs: **about 3.1× faster** |
+| Speculative decoding inside vLLM 0.35.0, draft and verification heads | Real requests, held-out prompts | 2 to 5 of about 156,000 verification tokens differ from vLLM's own head; all equal the pinned native scorer | Time per output token **−4.8%** (laptop) and **−5.7%** (Modal L40S) |
 | Embedding search, top-1 | Synthetic | Exact in every setting | 4.1–4.5× faster when neighbours stand out. **0.73× (slower)** on structureless data at batch 16 |
+| Embedding search, top-1, 1,048,576 passages | Real embeddings, Modal L40S | Exact on every searched query | 3.7–3.8× faster than a BF16 matmul. With the first pass in fitted axes: 6.8–8.7×, reading 0.38× the bytes. **0.88× (slower)** at batch 16 when it reads too little |
 | Sparse-attention indexer | Synthetic | Exact in all 340 combinations tried | No kernel yet, so no latency. Modelled bytes read with an INT4 first pass: 0.31–0.52× with BF16 keys, 0.58–0.83× with FP8 keys and 4 heads, **above 1× (a loss)** with 64 signed heads |
 
 In short: the selected ids equalled the pinned native scan everywhere it was tested. It is clearly faster where the
@@ -198,8 +200,37 @@ native score, of 151,936 (PyTorch reference, 256 states, all targets exact):
 | A wrong draft alone: the runner-up | 667 | 3,068 |
 | A wrong draft alone: a random token | 151,851 | 151,936 |
 
-The first pass already finds the right leader, and a wrong draft as the only seed can force a full scan. The vLLM
-plugin does not yet accept steps with draft tokens, so there is no end-to-end number for this path.
+The first pass already finds the right leader, and a wrong draft as the only seed can force a full scan.
+
+### Inside vLLM, with a draft model
+
+Qwen3-4B with Qwen3-0.6B as draft model and 3 draft tokens, greedy on both sides. The plugin handles the steps that
+carry draft tokens: the target's head returns every verification argmax in one call, and the plugin then applies
+vLLM's greedy rule (keep draft tokens while each equals the target's argmax, then emit the target's own token). The
+draft model gets a second two-pass head over its own weights (151,936 × 1,024). 512 held-out GSM8K requests, up to
+512 tokens, 8 in flight, 3 server runs per arm in rotating order, clock not pinned.
+
+| Time per output token, p50, three runs | Stock | Two-pass, verification only | Two-pass, both heads |
+|---|---|---|---|
+| Laptop RTX 4090 (`e2e-20261229-135320-5a282e`) | 9.674, 9.725, 9.713 ms | 9.525, 9.532, 9.538 ms | 9.220, 9.255, 9.250 ms |
+| Change of the median | | −1.9% | **−4.8%** |
+| Modal L40S (`e2e-20261229-221927-13e4c5`) | 6.572, 6.571, 6.571 ms | 6.430, 6.432, 6.418 ms | 6.197, 6.184, 6.204 ms |
+| Change of the median | | −2.2% | **−5.7%** |
+| Correct of 512, laptop | 478, 478, 477 | 480, 478, 477 | 474, 482, 476 |
+| Correct of 512, Modal | 477, 477, 478 | 477, 477, 476 | 478, 476, 477 |
+
+- More than half of the gain comes from the draft model's head, which runs three times per step.
+- All 18 timed runs are valid, with 0 fallback steps. Time to first token did not change (107–111 ms on the laptop).
+- **Verify runs**, with vLLM's own heads alongside. Laptop: 2 of 156,008 verification tokens and 1 of 119,593 draft
+  tokens differ (`e2egate-20261229-143116-d121e5`, GATE PASS: both verification tokens are the pinned scorer's).
+  Modal: 5 of 156,560 and 0 of 120,070 (`e2egate-20261229-225215-41ab36`, GATE PASS). With verification only: 1 of
+  156,492 and 2 of 155,836, both gates PASS. A draft token is a proposal: a different one can change how many are
+  accepted, never the output. The draft-token counts include padded rows of vLLM's CUDA graphs.
+- The plugin's acceptance rule disagreed with vLLM's rejection sampler in 0 steps of every verify run. A
+  disagreement fails the gate.
+- Limits: one model pair, one draft length, greedy only. The draft head serves batches of up to 64 rows.
+  Probabilistic drafting or rejection, block and FLy verification, watermarking and adaptive verification stay on
+  vLLM's own path.
 
 ## Sparse-attention indexer
 
@@ -260,6 +291,49 @@ the full scan.
 
 For top-k in PyTorch (work, not time): with the leaders scored first, an INT4 first pass left 0.002–12% of the
 corpus needing a native score for k from 1 to 100, and INT8 under 0.1%.
+
+### Real embeddings: 1,048,576 passages
+
+BEIR Natural Questions passages embedded with all-mpnet-base-v2 (768 dimensions, half precision), on a Modal L40S.
+Everything below passed its gate against the full native scan.
+
+**Work** (`retrieval-20261229-210423-9ec623`, 256 questions, exact in all 12 settings, no fallbacks). Share of
+passages that still need a native score with the leaders scored first, mean (p95):
+
+| First pass | Top-1 | Top-10 | Top-100 |
+|---|---|---|---|
+| 4 bits | 0.001% (0.003%) | 0.010% (0.031%) | 0.121% (0.329%) |
+| 3 bits | 0.008% (0.032%) | 0.127% (0.466%) | 1.402% (4.301%) |
+
+**Kernel time, top-1** against `F.linear` + `argmax` on the BF16 corpus (`retrieval-20261229-210839-7a8d40`):
+620.2 µs against 2,322.5 µs at batch 1 (3.74×) and 658.6 against 2,488.5 at batch 16 (3.78×).
+
+**First pass in fitted axes** (`tpc/head/turned.py`, run `turned-20261229-220921-66300d`). The axes are fitted to
+2,428 questions (their principal directions, then a fixed random mix inside each group of 128); the other 1,024
+questions are searched. The first pass stores 4 bits for the first groups only and nothing for the rest; what the
+unread groups could add is bounded per passage ([docs/METHOD.md](docs/METHOD.md), section 9). Median of 3 rounds:
+
+| First pass | Bytes read | Batch 1 | Batch 16 | 16-row blocks re-scored per query, of 65,536 |
+|---|---|---|---|---|
+| BF16 matmul + argmax | | 2,322.4 µs | 2,485.3 µs | |
+| Two-pass, 4 bits, stored axes | 1.00× | 620.0 µs | 658.9 µs | 13.8 |
+| Fitted axes, 4 of 6 groups | 0.69× | 452.9 µs | 490.5 µs | 16.8 |
+| Fitted axes, 3 of 6 groups | 0.54× | 360.2 µs | 399.1 µs | 24.7 |
+| Fitted axes, 2 of 6 groups | 0.38× | 267.4 µs | 338.3 µs | 95.7 |
+| Fitted axes, 1 of 6 groups | 0.23× | 194.0 µs | **2,828.4 µs** | 6,007.9 |
+
+- With 2 groups the kernel is 2.3× faster than the 4-bit kernel at batch 1 and 1.95× at batch 16, and 8.7× and 7.3×
+  faster than the BF16 matmul. Fewer bytes became less time here.
+- **With 1 group, batch 16 is slower than the plain BF16 matmul (0.88×)**: about 6,000 blocks per query are re-scored.
+- At 262,144 passages the picture is the same (`turned-20261229-220503-52cd23`): 56.5 µs with 2 groups against 137.1
+  µs and 593.3 µs at batch 1.
+- Without the mix inside the groups, 2 groups left 137.3 blocks instead of 95.7; the time was the same within 1%.
+- An earlier study in PyTorch with unequal bit widths per group (`rotation-20261229-210936-9df705`) counted work
+  only: 2 bits on average left 10.5 passages against 14.6 for 4 bits everywhere, and turning without unequal bits
+  gained nothing (104.1 against 105.0 at 3 bits).
+- Limits: one dataset, one embedding model, one GPU type, one run, top-1. The baseline is a PyTorch matmul, not a
+  search library. The fit needs queries like the ones that will be searched. Rotations and unequal bit budgets are
+  prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)); nothing here is claimed as new.
 
 ## Run it
 
@@ -369,7 +443,9 @@ hour and is billed for as long as it exists.
 - **One GPU, one model family so far.** All real-data numbers are Qwen3-4B on a laptop RTX 4090. Other heads, other
   GPUs and data-centre memory bandwidth may change the balance.
 - **The head kernel is top-1, BF16, greedy.** The PyTorch reference handles top-k and FP32; no kernel does yet.
-- **The indexer and retrieval evidence is synthetic.** Neither says anything about a real model or a real corpus.
+- **The indexer evidence is synthetic.** It says nothing about a real model.
+- **The retrieval evidence on real data is one corpus** (1,048,576 passages, one embedding model), top-1 in the
+  kernel, against a PyTorch matmul.
 - **The indexer has no kernel and no serving integration.** Its native scorer is an FP64 reference, not the
   arithmetic of a serving backend.
 - **The vLLM plugin is tied to vLLM 0.35.0** and refuses any other version.
@@ -378,7 +454,7 @@ hour and is billed for as long as it exists.
   tokens differed.
 - **The head kernel refuses weights that are not a contiguous BF16 matrix.** It does not copy them; pass
   `w.contiguous()`.
-- **Accuracy evidence is one run per head** on one dataset.
+- **Accuracy evidence is three runs per head on two datasets, one model** (`worklog.md`, 2026-12-29).
 - **Not new.** See [docs/PRIOR_ART.md](docs/PRIOR_ART.md) before citing or building on this.
 
 ## Where things are

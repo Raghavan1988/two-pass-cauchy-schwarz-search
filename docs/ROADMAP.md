@@ -45,15 +45,21 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] Verification step timing with the existing head on consecutive positions. Seed study.
 - [x] Finding: a draft token as seed adds nothing over the first pass's own leader, and a wrong draft as the only
       seed can force a full scan. Keep the leader search.
-- [ ] Make the vLLM plugin eligible for steps with draft tokens (it falls back today), then measure accepted tokens
-      per second end to end.
+- [x] The vLLM plugin handles steps with draft tokens and the draft model's head. Time per output token −4.8% on the
+      laptop and −5.7% on a Modal L40S (`e2e-20261229-135320-5a282e`, `e2e-20261229-221927-13e4c5`), gates passed.
+- [ ] Other draft lengths, a larger target model, and draft heads above 64 rows per step.
 - [ ] Sampling-based verification needs probabilities, not an argmax. Out of scope until top-k sampling works.
 
 ## 4. Retrieval
 
 - [x] Exact top-k in PyTorch for FP32 and BF16 corpora. Top-1 latency with the head kernel on a synthetic corpus.
-- [ ] A public embedding set with real queries (`--corpus`, `--queries`).
-- [ ] **Backlog: a fitted rotation with unequal bits for the first pass**, on that real embedding set. On the output
+- [x] A public embedding set with real queries: BEIR Natural Questions, 1,048,576 passages
+      (`retrieval-20261229-210423-9ec623`).
+- [x] A kernel with the first pass in fitted axes (`tpc/head/turned.py`): 2.3× over the 4-bit kernel at batch 1 with
+      0.38× the bytes, slower than a BF16 matmul at batch 16 when only one group is stored
+      (`turned-20261229-220921-66300d`). It stores 4 bits or nothing per group; unequal widths have no kernel.
+- [ ] A second corpus and embedding model, top-k in the kernel, and a comparison with a search library.
+- [ ] **Done in part (see above): a fitted rotation with unequal bits for the first pass**, on that real embedding set. On the output
       head it cut modelled bytes by about 18% (`headcascade-20261228-234829-103849`), too little there because the
       head is a small part of a decode step. In retrieval the scan is most of the work. Order: energy spectrum of
       the embeddings first (stop if it is flat), then the work study with batches counted, then the bound with

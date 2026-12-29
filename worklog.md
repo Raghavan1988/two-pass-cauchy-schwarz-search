@@ -500,3 +500,59 @@ Questions passages, all-mpnet-base-v2, 768 dimensions. Every step: GATE PASS aga
 
 `cloud/modal_jobs.py` now also writes each result to the Volume and has a `fetch` entry point, so a job started with
 `--detach` survives its client; `fetch` was tried on this run and returned identical files. Nothing was committed.
+
+## 2026-12-29 — speculative decoding end to end, and a turned kernel for retrieval
+
+**Speculative decoding in vLLM** (Qwen3-4B, Qwen3-0.6B as draft model, 3 draft tokens, greedy; 512 held-out GSM8K
+requests, up to 512 tokens, 8 in flight, 3 server runs per arm in rotating order). The plugin now handles steps with
+draft tokens: the target's head returns every verification argmax in one call and `accept` applies vLLM's greedy
+rule; the draft model gets a two-pass head over its own weights. Arms: stock; `two-pass-target` (verification only);
+`two-pass` (both heads). Real requests.
+
+| | Stock | Verification only | Both heads |
+|---|---|---|---|
+| Laptop RTX 4090, TPOT p50, ms (`e2e-20261229-135320-5a282e`) | 9.674, 9.725, 9.713 | 9.525, 9.532, 9.538 | 9.220, 9.255, 9.250 |
+| Change of the median | | −1.9% | −4.8% |
+| Correct of 512 | 478, 478, 477 | 480, 478, 477 | 474, 482, 476 |
+| Modal L40S, TPOT p50, ms (`e2e-20261229-221927-13e4c5`) | 6.572, 6.571, 6.571 | 6.430, 6.432, 6.418 | 6.197, 6.184, 6.204 |
+| Change of the median | | −2.2% | −5.7% |
+| Correct of 512 | 477, 477, 478 | 477, 477, 476 | 478, 476, 477 |
+
+All 18 timed runs valid, on mains locally, 0 fallback steps, clock not pinned. Verify runs, vLLM's own heads alongside:
+laptop 2 of 156,008 verification tokens differ (`e2egate-20261229-143116-d121e5`, PASS: both are the pinned scorer's
+token) and 1 of 119,593 draft tokens; verification-only arm 1 of 156,492 (`e2egate-20261229-143118-41e197`, PASS).
+Modal 5 of 156,560 and 0 of 120,070 draft tokens; verification-only 2 of 155,836; both gates PASS. The acceptance rule
+disagreed with vLLM's rejection sampler in 0 steps everywhere. Draft-row counts include padded rows of CUDA graphs.
+Limits: one model pair, one draft length, greedy only; the draft head serves batches up to 64 rows; probabilistic
+drafting, block and FLy verification fall back to vLLM. The step timer has no number with draft tokens.
+
+Short runs before the series: `e2e-stock-20261229-134717-f8a4e5` (a probe that stock speculative decoding runs, 16
+requests) and the 16-request gate `e2egate-20261229-135250-3d5b45` (PASS, 0 of 4,404). A warning from torch's compile
+cache for the draft model ("Cubin file ... not found") appears in every server log after that first probe, stock or not.
+
+**Turned kernel for retrieval** (`tpc/head/turned.py`, derivation in METHOD.md section 9, `tests/test_turned.py`). The
+first pass runs in axes fitted to queries and stores 4 bits for the first groups of 128 turned dimensions only; a new
+preparation kernel, then the existing screen, seed, rescore and pick kernels unchanged. Modal L40S, captured
+embeddings (BEIR Natural Questions, all-mpnet-base-v2, 768 dimensions), axes fitted on 2,428 questions, 1,024 others
+searched, top-1, gate = the id of the full rescore on every searched query at batch 1 and 16: PASS in all settings.
+
+| First pass | Bytes | 262,144 rows, batch 1 / 16, µs (`turned-20261229-220503-52cd23`) | 1,048,576 rows, batch 1 / 16, µs (`turned-20261229-220921-66300d`) | Blocks re-scored at 1,048,576 |
+|---|---|---|---|---|
+| BF16 matmul + argmax | | 593.3 / 630.2 | 2,322.4 / 2,485.3 | |
+| Two-pass, 4 bits, original axes | 1.00× | 137.1 / 156.2 | 620.0 / 658.9 | 13.8 |
+| Turned, 3 of 6 groups, mixed | 0.54× | 66.9 / 93.3 | 360.2 / 399.1 | 24.7 |
+| Turned, 2 of 6 groups, mixed | 0.38× | 56.5 / 102.6 | 267.4 / 338.3 | 95.7 |
+| Turned, 1 of 6 groups, mixed | 0.23× | 75.4 / 750.4 | 194.0 / 2,828.4 | 6,007.9 |
+
+So fewer bytes did become less time: 2.3× over the 4-bit kernel at batch 1 and 1.95× at batch 16 with 2 groups at
+1,048,576 rows. With 1 group, batch 16 is SLOWER than the plain BF16 scan (0.88×): too many blocks to re-score. Mixing
+the dimensions inside a group cut the re-scored blocks (95.7 against 137.3) and changed the time little. Limits: one
+dataset, one embedding model, one GPU type, one run, top-1, a PyTorch matmul as the baseline and no search library.
+The first Modal attempt (`results/cloud/modal-turned-l40s-20261229-140005/`) stopped after its tests: two new tests of
+mine that remove a term of the bound used random queries, for which the weakened bound still held; they now aim along
+the worst direction. No novelty is claimed: rotations and unequal budgets are prior art (PRIOR_ART.md).
+
+Tests: 469 passed, 3 skipped locally after the series. The plugin was changed after the timed runs in two places that
+do not alter serving (the version check now precedes the new imports; a missing speculator is tolerated when counters
+are written). Records made on Modal and locally carry `1a47a00-dirty`: the runs came before the commit. README, AGENTS.md, ROADMAP.md
+and results/README.md now carry these results. Not done: the rotation test on the sparse-attention indexer.

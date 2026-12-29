@@ -32,8 +32,8 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 |---|---|---|---|---|
 | Output head | `tpc/linear.py` | `tpc/head/kernel.py` (Triton, top-1, BF16) | vLLM 0.35.0 plugin, greedy only | Real hidden states, local GPU |
 | Sparse-attention indexer | `tpc/indexer/` | None | None | Synthetic tensors only |
-| Speculative verification | `tpc/spec.py` | The head kernel at batch n + 1 | None (the plugin falls back on draft tokens) | Real hidden states, local GPU |
-| Retrieval | `tpc/retrieval.py` | The head kernel (top-1, up to 262,144 rows) | None | Synthetic corpus only |
+| Speculative verification | `tpc/spec.py` | The head kernel at batch n + 1 | vLLM 0.35.0 plugin: greedy verification, and the draft model's head | Real requests, local GPU and Modal L40S |
+| Retrieval | `tpc/retrieval.py`, `tpc/rotated.py` | The head kernel, and `tpc/head/turned.py` with the first pass in fitted axes (top-1, up to 1,048,576 rows) | None | Real embeddings (one corpus), Modal L40S |
 
 ## Machine facts (probed 2026-12-28)
 
@@ -67,6 +67,8 @@ tpc/indexer/reference.py   native indexer scorer; presets for the Qwen-like and 
 tpc/indexer/certificates.py  three bounds: independent, joint over subsets, joint over active heads
 tpc/indexer/search.py      IndexerIndex, the four configurations, synthetic tensors
 tpc/head/kernel.py         the Triton output head (INT4 first pass, BF16 second pass)
+tpc/head/turned.py         the same kernel with its first pass in fitted axes, storing the leading groups only
+tpc/rotated.py             PyTorch reference: certified search in turned axes with unequal bits per group
 tpc/head/plugin/           vLLM 0.35.0 plugin (TPC_HEAD=1)
 tpc/head/step_timer/       in-server step timer plugin (TPC_STEP_TIMER=<file>)
 tpc/bench/common.py        run ids, append-only records, GPU lock, sleep inhibitor, clock pin, monitor, CUDA-graph timing
@@ -78,10 +80,14 @@ tpc/bench/head_bits.py     work study: could the head's first pass read less? Fe
 tpc/bench/spec.py          speculative verification: step time and seed study
 tpc/bench/indexer.py       indexer pruning study (synthetic, or --capture for real tensors)
 tpc/bench/retrieval.py     retrieval: pruning study and kernel time
+tpc/bench/rotation.py      work study of turned axes with unequal bits (PyTorch, no time)
+tpc/bench/turned.py        gate, work and time of the turned kernel
+tpc/bench/embed_beir.py    embeds a public retrieval set (the input of the three studies above)
 tpc/bench/suite.py         one entry point for all of it, on any machine
 tpc/e2e/                   start and stop vLLM, streaming client (TTFT, TPOT), runs with four heads (stock, two-pass,
                            Marlin INT4, plain BF16), answer scoring, replay of tokens that differed from vLLM's head
 cloud/modal_app.py         the suite on a Modal GPU
+cloud/modal_jobs.py        single paid jobs on Modal: retrieval, the turned kernel, speculative decoding. Each needs the user's go-ahead
 cloud/runpod_bootstrap.sh  the suite on a rented pod (untested)
 traces/gsm8k_200.jsonl     the fixed request trace. Never regenerate it
 traces/gsm8k_heldout.jsonl the other 1,119 GSM8K test questions, not used during development
@@ -111,6 +117,9 @@ python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --arms stock,two-pass,marlin-int4,bf16-direct --verify
 python -m tpc.e2e.run replay --run <verify run id> [--cache cache/states_qwen3-4b.pt]   # the verify gate again on a recorded run (CPU)
 python -m tpc.bench.head_bits run --cache cache/states_qwen3-4b.pt   # can the first pass use fewer than 4 bits? (work, not time)
+python -m tpc.e2e.run run --model Qwen/Qwen3-4B --arms stock,two-pass-target,two-pass --verify-arms two-pass \
+    --serve-args '--speculative-config {"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}'   # speculative decoding
+python -m tpc.bench.turned run --cache <states.pt of tpc.bench.embed_beir>    # the turned kernel: gate, work, time
 
 python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B   # all of the above, short
 modal run cloud/modal_app.py                                     # the smoke tier on a Modal L4
