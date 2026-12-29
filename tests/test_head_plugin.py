@@ -28,7 +28,8 @@ def fake_vllm(monkeypatch, version):
 
     names = ["vllm", "vllm.logger", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu", "vllm.v1.worker.gpu.input_batch",
              "vllm.v1.worker.gpu.model_runner", "vllm.v1.worker.gpu.sample", "vllm.v1.worker.gpu.sample.output",
-             "vllm.v1.worker.gpu.sample.sampler"]
+             "vllm.v1.worker.gpu.sample.sampler", "vllm.v1.worker.gpu.spec_decode", "vllm.v1.worker.gpu.spec_decode.rejection_sampler",
+             "vllm.v1.worker.gpu.spec_decode.speculator"]
     mods = {n: types.ModuleType(n) for n in names}
     mods["vllm"].__version__ = version
     mods["vllm.logger"].init_logger = logging.getLogger
@@ -36,6 +37,9 @@ def fake_vllm(monkeypatch, version):
     mods["vllm.v1.worker.gpu.model_runner"].GPUModelRunner = GPUModelRunner
     mods["vllm.v1.worker.gpu.sample.output"].SamplerOutput = None
     mods["vllm.v1.worker.gpu.sample.sampler"].Sampler = type("Sampler", (), {})
+    mods["vllm.v1.worker.gpu.spec_decode.rejection_sampler"].gather_draft_sampled = None
+    mods["vllm.v1.worker.gpu.spec_decode.rejection_sampler"].RejectionSampler = type("RejectionSampler", (), {})
+    mods["vllm.v1.worker.gpu.spec_decode.speculator"].DraftModelSpeculator = type("DraftModelSpeculator", (), {"sample_draft": lambda self, *a: "vllm's draft"})
     for n, m in mods.items():
         monkeypatch.setitem(sys.modules, n, m)
     monkeypatch.setenv("TPC_HEAD", "1")

@@ -64,9 +64,9 @@ from tpc.e2e import score
 
 OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
-HEAD = {"stock": None, "two-pass": "1", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
+HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
-PINNED = ("two-pass",)                                   # arms that promise the pinned native scorer's token: Check B gates them
+PINNED = ("two-pass", "two-pass-target")                                   # arms that promise the pinned native scorer's token: Check B gates them
 GATES = RESULTS / "e2e_replay.jsonl"
 METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p50", "TTFT p50"), ("step_ms_median", "decode step"),
            ("tokens_per_s", "tokens/s"))
@@ -143,7 +143,8 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     limit = {i["id"]: a.max_tokens or i.get("max_tokens") or 1 << 30 for i in items}       # the token limit each request ran under
     st = _stats(stats)
     window = {k: st[k] - (warm.get(k) or 0) if st.get(k) is not None else None
-              for k in ("two_pass_steps", "two_pass_rows", "fallback_steps", "verify_rows", "verify_mismatches")}
+              for k in ("two_pass_steps", "two_pass_rows", "fallback_steps", "verify_rows", "verify_mismatches", "spec_steps", "spec_rows",
+                        "spec_struct_mismatches", "draft_verify_rows", "draft_verify_mismatches")}
     if window["fallback_steps"]:
         window["fallback_steps"] -= 1                                # the closing request itself
     period = decode_steps(steps, a.concurrency)
@@ -166,6 +167,9 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
            "two_pass_steps": window["two_pass_steps"], "fallback_steps": window["fallback_steps"], "head_rows": window["two_pass_rows"],
            "head_rows_warmup": warm.get("two_pass_rows"), "verify_rows": window["verify_rows"] if verify else None,
            "verify_mismatches": window["verify_mismatches"] if verify else None,
+           "spec_steps": window["spec_steps"], "spec_rows": window["spec_rows"], "spec_struct_mismatches": window["spec_struct_mismatches"],
+           "draft_head": st.get("draft_head"), "draft_traced_calls": st.get("draft_traced_calls"), "draft_fallback_calls": st.get("draft_fallback_calls"),
+           "draft_verify_rows": window["draft_verify_rows"], "draft_verify_mismatches": window["draft_verify_mismatches"],
            "scored": len(scored), "correct": sum(r["correct"] for r in scored), "no_answer": sum(r["answer"] is None for r in scored),
            "length_stops": sum(r["finish_reason"] == "length" for r in recs),
            "stops_at_limit": sum(r["finish_reason"] == "stop" and r["completion_tokens"] >= limit.get(r["id"], 1 << 30) for r in recs), "wrong_ids": [r["id"] for r in scored if not r["correct"]],
@@ -176,7 +180,10 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     print(f"{rid} {'valid' if not why else 'INVALID: ' + '; '.join(why)}  TTFT p50 {rec.get('ttft_ms_p50', 0):.1f} ms  TPOT p50 {rec.get('tpot_ms_p50', 0):.3f} ms  "
           f"step {step} ms  {rec['tokens_per_s']:.0f} tok/s  KV {rec['kv_cache_tokens']}  head rows {rec['head_rows']} of {tokens} tokens, "
           f"fallbacks {rec['fallback_steps']}{acc}"
-          + (f"  verify: {rec['verify_mismatches']} of {rec['verify_rows']} compared tokens differ" if verify else ""), flush=True)
+          + (f"  verify: {rec['verify_mismatches']} of {rec['verify_rows']} compared tokens differ" if verify else "")
+          + (f"  draft steps {rec['spec_steps']}, rows {rec['spec_rows']}, draft head {rec['draft_head']}" if rec["spec_steps"] else "")
+          + (f", draft tokens that differ {rec['draft_verify_mismatches']} of {rec['draft_verify_rows']}, acceptance-rule mismatches "
+             f"{rec['spec_struct_mismatches']}" if verify and rec["spec_steps"] else ""), flush=True)
     return rec
 
 
@@ -290,7 +297,13 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
         return done("NOT RUN", f"{r['arm']} does not promise the pinned scorer's token: its count against vLLM's head is the result")
     if not r.get("verify") or not r.get("valid", True) or r.get("verify_rows") is None or r.get("verify_mismatches") is None:
         return done("NOT RUN", "not a valid verify run with complete counters")
-    total = _stats(raw / "head_stats.json").get("verify_mismatches")
+    whole = _stats(raw / "head_stats.json")
+    g.update(spec_rows=r.get("spec_rows"), spec_struct_mismatches=whole.get("spec_struct_mismatches", r.get("spec_struct_mismatches")),
+             draft_differ=r.get("draft_verify_mismatches"), draft_compared=r.get("draft_verify_rows"))
+    if g["spec_struct_mismatches"]:
+        return done("FAIL", f"in {g['spec_struct_mismatches']} steps with draft tokens vLLM's rejection sampler did not accept what its own "
+                            "argmaxes imply under the greedy rule: the plugin's acceptance rule is not vLLM's")
+    total = whole.get("verify_mismatches")
     total = r["verify_mismatches"] if total is None else max(total, r["verify_mismatches"])
     path = raw / "mismatches.pt"
     cases = torch.load(path, map_location="cpu") if path.exists() else []

@@ -259,3 +259,63 @@ def test_svamp_trace_has_the_request_format_of_the_gsm8k_traces():
     assert len(rows) == 1000 == len({r["id"] for r in rows}) and all(set(r) == set(ref) for r in rows)
     assert all(r["messages"][0]["content"].startswith(ref["messages"][0]["content"][:60]) and float(r["gold"]) >= 0 for r in rows)
     assert score.correct("so 3 + 4.\nAnswer: 7", rows[0]["gold"]) is (float(rows[0]["gold"]) == 7)
+
+
+def _plugin():
+    spec = importlib.util.spec_from_file_location("tpc_head_plugin_accept", Path(server.PLUGIN) / "tpc_head_plugin.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _greedy_rule(tokens, cu, drafts, width):
+    """vLLM 0.35.0's greedy verification, one request at a time (rejection_sampler_utils._rejection_kernel, read 2026-12-29)."""
+    out, num = [[0] * width for _ in cu[:-1]], []
+    for r, (a, b) in enumerate(zip(cu[:-1], cu[1:])):
+        n = 0
+        for i in range(b - a - 1):                                    # the draft tokens of this request
+            out[r][i] = tokens[a + i]
+            if tokens[a + i] != drafts[a + i + 1] or drafts[a + i + 1] < 0:
+                break
+            n += 1
+        else:
+            out[r][b - a - 1] = tokens[b - 1]                         # all accepted: the extra token
+        num.append(n + 1)
+    return out, num
+
+
+def test_accept_is_vllms_greedy_rule_on_random_batches():
+    import torch
+
+    accept, g = _plugin().accept, torch.Generator().manual_seed(0)
+    for _ in range(300):
+        reqs, width = int(torch.randint(1, 9, (1,), generator=g)), int(torch.randint(1, 6, (1,), generator=g)) + 1
+        rows = torch.randint(1, width + 1, (reqs,), generator=g)      # 0 to width-1 draft tokens and one more row
+        cu = torch.cat([torch.zeros(1, dtype=torch.long), rows.cumsum(0)]).to(torch.int32)
+        n = int(cu[-1])
+        tokens = torch.randint(0, 3, (n,), generator=g)               # few values, so that draft tokens are often right
+        drafts = torch.randint(-1, 3, (n,), generator=g).to(torch.int32)      # -1: a placeholder, never accepted
+        sampled, num = accept(tokens, cu, drafts, width)
+        want, want_num = _greedy_rule(tokens.tolist(), cu.tolist(), drafts.tolist(), width)
+        assert num.tolist() == want_num
+        for r, k in enumerate(want_num):
+            assert sampled[r, :k].tolist() == want[r][:k]
+
+
+def test_accept_keeps_all_drafts_then_adds_one_and_stops_at_the_first_wrong_one():
+    import torch
+
+    accept = _plugin().accept
+    cu = torch.tensor([0, 4, 8, 9], dtype=torch.int32)                # 3 drafts, 3 drafts, none
+    drafts = torch.tensor([9, 5, 6, 7, 9, 5, 6, 7, 9], dtype=torch.int32)      # row 0 of a request holds its last sampled token
+    tokens = torch.tensor([5, 6, 7, 8, 5, 1, 7, 8, 3])
+    sampled, num = accept(tokens, cu, drafts, 4)
+    assert num.tolist() == [4, 2, 1]
+    assert sampled[0].tolist() == [5, 6, 7, 8] and sampled[1, :2].tolist() == [5, 1] and sampled[2, 0].item() == 3
+
+
+def test_gate_fails_when_the_acceptance_rule_disagrees_with_vllm(tmp_path, capsys):
+    r = {"run_id": "x", "arm": "two-pass", "model": "m", "verify": True, "valid": True, "verify_rows": 10, "verify_mismatches": 0,
+         "spec_rows": 10, "spec_struct_mismatches": 1}
+    g = run.gate(r, raw=tmp_path, out=tmp_path / "g.jsonl")
+    assert g["gate"] == "FAIL" and "acceptance rule" in g["why"]
