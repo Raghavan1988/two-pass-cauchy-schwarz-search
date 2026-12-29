@@ -218,7 +218,12 @@ def quantiles(v: list[float], qs=(0.5, 0.95, 0.99)) -> dict:
 
 
 def order(impls, rnd: int) -> list[str]:
-    """Rotate by round and reverse every other round, so no implementation always follows the same neighbour."""
-    r = rnd % len(impls)
+    """
+    Rotate by one place per round, and reverse on every second pass through the rotations. Over 2 * len(impls) rounds every
+    implementation runs in every position equally often and follows each neighbour equally often. (An earlier version
+    reversed on every odd round, which for two implementations undid the rotation: the first one always ran first.)
+    """
+    n = len(impls)
+    r = rnd % n
     o = list(impls[r:]) + list(impls[:r])
-    return o[::-1] if rnd % 2 else o
+    return o[::-1] if (rnd // n) % 2 else o
