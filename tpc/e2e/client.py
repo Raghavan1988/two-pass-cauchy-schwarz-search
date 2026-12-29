@@ -24,18 +24,19 @@ from concurrent.futures import ThreadPoolExecutor
 SAMPLING = {"temperature": 0.0, "seed": 0, "chat_template_kwargs": {"enable_thinking": False}}
 
 
-def payload(item: dict, max_tokens: int | None) -> dict:
+def payload(item: dict, max_tokens: int | None, thinking: bool = False) -> dict:
+    """`thinking` lets the model reason before it answers (Qwen3's chat template): much longer outputs, still greedy."""
     return {"model": "model", "messages": item["messages"], "max_tokens": max_tokens or item["max_tokens"], "stream": True,
-            "stream_options": {"include_usage": True}, **SAMPLING}
+            "stream_options": {"include_usage": True}, **SAMPLING, "chat_template_kwargs": {"enable_thinking": thinking}}
 
 
-def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> dict:
+def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float, thinking: bool = False) -> dict:
     rec = {"id": item["id"], "error": None, "completion_tokens": None, "prompt_tokens": None, "finish_reason": None}
     text, first, last = [], None, None
     sent = time.perf_counter()
     rec["sent_s"] = sent - t_zero
     try:
-        with client.stream("POST", url + "/v1/chat/completions", json=payload(item, max_tokens)) as r:
+        with client.stream("POST", url + "/v1/chat/completions", json=payload(item, max_tokens, thinking)) as r:
             r.raise_for_status()
             for line in r.iter_lines():
                 if not line.startswith("data: ") or line == "data: [DONE]":
@@ -62,7 +63,8 @@ def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> 
     return rec
 
 
-def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "closed", max_tokens: int | None = None) -> tuple[list[dict], float]:
+def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "closed", max_tokens: int | None = None,
+           thinking: bool = False) -> tuple[list[dict], float]:
     """Returns (one record per request in trace order, wall seconds)."""
     import httpx
 
@@ -75,7 +77,7 @@ def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "close
                 wait = t_zero + item["arrival_s"] - time.perf_counter()
                 if wait > 0:
                     time.sleep(wait)
-            return one(client, url, item, max_tokens, t_zero)
+            return one(client, url, item, max_tokens, t_zero, thinking)
 
         with ThreadPoolExecutor(concurrency if mode == "closed" else len(items)) as pool:
             out = list(pool.map(go, items))
