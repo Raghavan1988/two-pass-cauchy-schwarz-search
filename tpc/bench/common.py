@@ -1,0 +1,224 @@
+"""
+tpc/bench/common.py — PURPOSE
+=============================
+What every benchmark shares: one GPU job at a time, CUDA-graph timing, a 10 Hz monitor of clock, temperature and power, and
+append-only JSONL records that say where they were measured.
+
+Timing method. Serving engines replay decode steps as CUDA graphs, so launches are timed the same way:
+    graph_of(fn, reps)   one graph holding `reps` calls on `reps` different inputs: the mean cost per call, least overhead
+    each_call(fns)       one graph per input, each replay timed by itself: the per-call distribution (p50, p95, max). A two-pass
+                         search does data-dependent work, so its tail matters and a mean hides it.
+Times come from CUDA events on the GPU's own clock.
+
+Nothing here needs root. Clocks are left as the driver sets them and are recorded, because a laptop GPU that heats up or hits
+its power limit changes speed mid-run.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import subprocess
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+RESULTS = Path(os.environ.get("TPC_RESULTS", REPO / "results"))
+LOCK = Path(os.environ.get("TPC_GPU_LOCK", "/tmp/tpc-gpu0.lock"))
+
+
+def run_id(prefix: str) -> str:
+    return f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+
+
+def git_sha() -> str:
+    if os.environ.get("TPC_GIT_SHA"):                                 # set by cloud wrappers: the container has no .git
+        return os.environ["TPC_GIT_SHA"]
+    try:
+        sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True, timeout=10).stdout.strip()
+        return (sha or "unknown") + ("-dirty" if dirty else "")
+    except Exception:
+        return "unknown"
+
+
+def append(path: Path | str, rec: dict) -> None:
+    """One JSON line per attempt. Result files are append-only: never edit or delete a line."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+@contextlib.contextmanager
+def gpu_lock():
+    """Exclusive lock: two measurements on one GPU would time each other."""
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"another GPU job holds {LOCK}; run one measurement at a time") from None
+        yield
+
+
+@contextlib.contextmanager
+def locked_clock(mhz: int | None):
+    """
+    Pin the GPU's graphics clock so implementations are compared at one frequency, and always release it afterwards.
+    Needs passwordless `sudo nvidia-smi`. A run killed with SIGKILL leaves the lock on: release it with `sudo nvidia-smi -rgc`.
+    """
+    if not mhz:
+        yield
+        return
+    r = subprocess.run(["sudo", "-n", "nvidia-smi", "-i", "0", "-lgc", f"{mhz},{mhz}"], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"could not lock the GPU clock at {mhz} MHz: {(r.stdout + r.stderr).strip()[:200]}")
+    try:
+        yield
+    finally:
+        subprocess.run(["sudo", "-n", "nvidia-smi", "-i", "0", "-rgc"], capture_output=True, text=True)
+
+
+def environment() -> dict:
+    """Where a record was measured. No host or user names."""
+    import torch
+
+    env = {"git_sha": git_sha(), "torch": torch.__version__, "platform": os.environ.get("TPC_PLATFORM", "local"),
+           "timestamp": datetime.now().isoformat(timespec="seconds")}
+    for mod in ("triton", "vllm"):
+        try:
+            env[mod] = __import__(mod).__version__
+        except Exception:
+            env[mod] = None
+    if torch.cuda.is_available():
+        p = torch.cuda.get_device_properties(0)
+        env.update(gpu_name=p.name, gpu_memory_gb=round(p.total_memory / 2**30, 1), gpu_capability=f"{p.major}.{p.minor}")
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=driver_version,power.limit", "--format=csv,noheader"], capture_output=True, text=True,
+                               timeout=10).stdout.strip().split(", ")
+            env.update(driver=q[0], power_limit=q[1] if len(q) > 1 else None)
+        except Exception:
+            pass
+    return env
+
+
+class Monitor:
+    """Samples graphics clock, temperature and power at 10 Hz through NVML. Silent no-op when NVML is missing."""
+
+    def __init__(self, hz: float = 10.0):
+        self.dt, self.rows, self._stop, self._h = 1 / hz, [], threading.Event(), None
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            self._nv, self._h = pynvml, pynvml.nvmlDeviceGetHandleByIndex(0)
+        except Exception:
+            pass
+
+    def read(self) -> dict:
+        nv, h, row = self._nv, self._h, {"t": time.monotonic()}
+        for key, fn in (("clock_mhz", lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_GRAPHICS)),
+                        ("temp_c", lambda: nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU)),
+                        ("power_w", lambda: nv.nvmlDeviceGetPowerUsage(h) / 1000)):
+            try:
+                row[key] = fn()
+            except Exception:
+                row[key] = None
+        return row
+
+    def __enter__(self):
+        if self._h is not None:
+            def loop():
+                while not self._stop.wait(self.dt):
+                    self.rows.append(self.read())
+            self._t = threading.Thread(target=loop, daemon=True)
+            self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._h is not None:
+            self._t.join(timeout=2)
+
+    def summary(self, t0: float | None = None, t1: float | None = None) -> dict:
+        rows = [r for r in self.rows if (t0 is None or r["t"] >= t0) and (t1 is None or r["t"] <= t1)]
+        out = {"monitor_samples": len(rows)}
+        for key in ("clock_mhz", "temp_c", "power_w"):
+            v = [r[key] for r in rows if r.get(key) is not None]
+            if v:
+                out.update({f"{key}_mean": round(sum(v) / len(v), 2), f"{key}_min": min(v), f"{key}_max": max(v)})
+        return out
+
+
+def graph_of(fn, reps: int):
+    """Capture fn(0), fn(1), ... fn(reps - 1) in one CUDA graph. Warm-up and Triton compilation happen outside the capture."""
+    import torch
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for i in range(min(3, reps)):
+            fn(i)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for i in range(reps):
+            fn(i)
+    return g
+
+
+def replay_us(g, calls: int, iters: int) -> list[float]:
+    """`iters` timed replays of a graph of `calls` calls: microseconds per call, one value per replay."""
+    import torch
+
+    out = []
+    for _ in range(iters):
+        b, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        b.record()
+        g.replay()
+        e.record()
+        e.synchronize()
+        out.append(b.elapsed_time(e) * 1e3 / calls)
+    return out
+
+
+def each_call(fn, n_inputs: int, iters: int) -> list[float]:
+    """One graph per input, every replay timed alone: microseconds per call, n_inputs * iters values."""
+    graphs = [graph_of(lambda _, i=i: fn(i), 1) for i in range(n_inputs)]
+    out = []
+    for _ in range(iters):
+        for g in graphs:
+            out += replay_us(g, 1, 1)
+    return out
+
+
+def drive(g, calls: int, seconds: float) -> tuple[int, float, float]:
+    """Replay a graph for `seconds`. Returns (calls made, t0, t1) on the host clock, synchronised at both ends."""
+    import torch
+
+    torch.cuda.synchronize()
+    n, t0 = 0, time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        g.replay()
+        g.replay()
+        n += 2 * calls
+        torch.cuda.synchronize()
+    return n, t0, time.monotonic()
+
+
+def quantiles(v: list[float], qs=(0.5, 0.95, 0.99)) -> dict:
+    s = sorted(v)
+    out = {f"p{round(q * 100)}": s[min(len(s) - 1, int(q * (len(s) - 1) + 0.5))] for q in qs}
+    out.update(mean=sum(s) / len(s), min=s[0], max=s[-1], n=len(s))
+    return out
+
+
+def order(impls, rnd: int) -> list[str]:
+    """Rotate by round and reverse every other round, so no implementation always follows the same neighbour."""
+    r = rnd % len(impls)
+    o = list(impls[r:]) + list(impls[:r])
+    return o[::-1] if rnd % 2 else o
