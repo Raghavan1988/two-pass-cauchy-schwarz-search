@@ -53,9 +53,21 @@ def append(path: Path | str, rec: dict) -> None:
         f.write(json.dumps(rec) + "\n")
 
 
+def ac_online(root: Path = Path("/sys/class/power_supply")) -> int | None:
+    """1 on mains power, 0 on battery, None when the machine does not say (a desktop, a cloud GPU, a container)."""
+    try:
+        mains = [int((d / "online").read_text()) for d in root.iterdir() if (d / "type").read_text().strip() == "Mains"]
+    except (OSError, ValueError):
+        return None
+    return max(mains) if mains else None
+
+
 @contextlib.contextmanager
 def gpu_lock():
-    """Exclusive lock: two measurements on one GPU would time each other."""
+    """Exclusive lock: two measurements on one GPU would time each other. Says so loudly when the machine runs on battery."""
+    if ac_online() == 0:
+        print("WARNING: this machine is ON BATTERY. A GPU on battery is throttled: timings from this run are not evidence. "
+              "Records carry ac_online_min = 0.", flush=True)
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(LOCK, "w") as f:
         try:
@@ -100,14 +112,17 @@ def environment() -> dict:
         try:
             q = subprocess.run(["nvidia-smi", "--query-gpu=driver_version,power.limit", "--format=csv,noheader"], capture_output=True, text=True,
                                timeout=10).stdout.strip().split(", ")
-            env.update(driver=q[0], power_limit=q[1] if len(q) > 1 else None)
+            env.update(driver=q[0], power_limit=q[1] if len(q) > 1 else None, ac_online=ac_online())
         except Exception:
             pass
     return env
 
 
 class Monitor:
-    """Samples graphics clock, temperature and power at 10 Hz through NVML. Silent no-op when NVML is missing."""
+    """
+    Samples graphics clock, temperature, power and the power source (mains or battery) at 10 Hz. Silent no-op when NVML is missing.
+    `ac_online_min` = 0 in a record means the machine was on battery at some sample of the timed window: do not use its timing.
+    """
 
     def __init__(self, hz: float = 10.0):
         self.dt, self.rows, self._stop, self._h = 1 / hz, [], threading.Event(), None
@@ -120,7 +135,7 @@ class Monitor:
             pass
 
     def read(self) -> dict:
-        nv, h, row = self._nv, self._h, {"t": time.monotonic()}
+        nv, h, row = self._nv, self._h, {"t": time.monotonic(), "ac_online": ac_online()}
         for key, fn in (("clock_mhz", lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_GRAPHICS)),
                         ("temp_c", lambda: nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU)),
                         ("power_w", lambda: nv.nvmlDeviceGetPowerUsage(h) / 1000)):
@@ -146,7 +161,8 @@ class Monitor:
 
     def summary(self, t0: float | None = None, t1: float | None = None) -> dict:
         rows = [r for r in self.rows if (t0 is None or r["t"] >= t0) and (t1 is None or r["t"] <= t1)]
-        out = {"monitor_samples": len(rows)}
+        ac = [r["ac_online"] for r in rows if r.get("ac_online") is not None]
+        out = {"monitor_samples": len(rows), "ac_online_min": min(ac) if ac else None, "on_battery_samples": sum(v == 0 for v in ac) if ac else None}
         for key in ("clock_mhz", "temp_c", "power_w"):
             v = [r[key] for r in rows if r.get(key) is not None]
             if v:
