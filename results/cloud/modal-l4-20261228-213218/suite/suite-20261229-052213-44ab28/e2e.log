@@ -1,0 +1,14 @@
+e2e-stock-20261229-052710-ac7286 valid  TTFT p50 32.4 ms  TPOT p50 6.141 ms  step 6.142 ms  606 tok/s  kernel steps None fallbacks None
+e2e-two-pass-20261229-052947-dbdfd0 valid  TTFT p50 30.3 ms  TPOT p50 5.249 ms  step 5.219 ms  704 tok/s  kernel steps 196 fallbacks 4
+e2e-two-pass-verify-20261229-053107-35af52 valid  TTFT p50 47.5 ms  TPOT p50 8.338 ms  step 8.390 ms  446 tok/s  kernel steps 196 fallbacks 4  verify mismatches 0
+
+e2e-20261229-052710-406962  NVIDIA L4 (modal)  Qwen/Qwen3-0.6B  vLLM 0.35.0  16 requests, closed loop, concurrency 4, up to 64 tokens
+arm       runs  TTFT p50  TTFT p95  TPOT p50  TPOT p95  step ms   tok/s   kernel steps / fallbacks
+stock        1      32.4      43.8     6.141     6.211    6.142     606   
+two-pass     1      30.3      40.6     5.249     5.273    5.219     704   196 / 4
+two-pass against stock: TPOT p50 -14.5%, TPOT p95 -15.1%, TTFT p50 -6.4%, decode step -15.0%, tokens/s +16.2%
+  ONE run per arm: the run-to-run spread is unknown, so treat these changes as indications only
+answers with identical text: stock against two-pass 16 of 16
+  (batches form differently from run to run, so texts differ between two runs of the SAME arm too: the verify count is the evidence)
+verify run: 196 kernel steps, 0 tokens differ from vLLM's own head
+graphics clock 1838 to 1873 MHz (not locked)

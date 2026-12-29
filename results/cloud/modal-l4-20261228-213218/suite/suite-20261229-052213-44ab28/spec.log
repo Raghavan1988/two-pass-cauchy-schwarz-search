@@ -1,0 +1,14 @@
+
+spec-20261229-052615-8e1ece  NVIDIA L4 (modal)  head 151936 x 1024  Qwen/Qwen3-0.6B, 16 questions of gsm8k_200.jsonl, greedy, up to 128 new tokens
+verification step = head over n drafts + 1 bonus position, consecutive positions of one sequence
+drafts rows   bf16 us  two-pass us  speed-up  saved us
+     3    4    1279.0        389.7     3.28x     889.2
+
+vocabulary rows that need a native score, of 151936 (plain PyTorch two-pass search, top-1)
+where the floor comes from                mean     p50      p95      max  wrong targets
+screen leader (the head as it is)         10.2       4       48       73        0/64
+right draft + screen leader               10.2       4       48       73        0/64
+right draft alone                         10.2       4       48       73        0/64
+wrong draft alone: the runner-up         183.3      38      834     2834        0/64
+wrong draft alone: a random token     151327.6  151912   151936   151936        0/64
+GATE PASS (kernel prune errors 0, wrong targets in the seed study 0)
