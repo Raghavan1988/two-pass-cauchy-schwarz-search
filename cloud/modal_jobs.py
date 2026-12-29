@@ -150,6 +150,51 @@ def retrieval_job(rows: int, git_sha: str, name: str) -> dict:
     return keep(collect(log), name)
 
 
+@app.function(gpu="L40S", timeout=60 * 60, cpu=8, memory=65536, volumes=VOLUMES, max_containers=1)
+def turned_job(rows: int, git_sha: str, name: str) -> dict:
+    """The turned kernel on the embeddings that retrieval_job stored: its tests, then gate, work and time (tpc.bench.turned)."""
+    import os
+
+    bad = ready()
+    if bad:
+        return keep({"exit_code": 3, "error": bad, "files": {}}, name)
+    env = {**os.environ, "TPC_GIT_SHA": git_sha, "TPC_RESULTS": f"{REMOTE}/results"}
+    emb, log = f"/work/emb_beir_nq_{rows}", {}
+    if not pathlib.Path(emb, "states.pt").exists():
+        return keep({"exit_code": 4, "error": f"{emb} is not on the Volume: run the retrieval job first", "files": {}}, name)
+    log.setdefault("_text", {})["embed_meta.json"] = pathlib.Path(emb, "meta.json").read_text()
+    if step("tests", ["pytest", "-q", "-p", "no:cacheprovider", "tests/test_turned.py", "tests/test_head.py", "tests/test_gpu.py"], env, log):
+        return keep({**collect(log), "error": "the tests failed: nothing was timed"}, name)
+    step("turned_262144", ["tpc.bench.turned", "run", "--cache", f"{emb}/states.pt", "--rows", "262144", "--block-n", "64", "--stored", "1,2,3,4"], env, log)
+    step("turned_1048576", ["tpc.bench.turned", "run", "--cache", f"{emb}/states.pt", "--block-n", "256", "--stored", "1,2,3,4"], env, log)
+    return keep(collect(log), name)
+
+
+SPEC = '--speculative-config {"method":"draft_model","model":"%s","num_speculative_tokens":%d}'
+
+
+@app.function(gpu="L40S", timeout=120 * 60, cpu=8, memory=65536, volumes=VOLUMES, max_containers=1)
+def spec_job(model: str, draft: str, tokens: int, requests: int, rounds: int, git_sha: str, name: str) -> dict:
+    """Speculative decoding in vLLM with a draft model: stock, two-pass on verification only, two-pass on both heads; then the verify gates."""
+    import os
+
+    bad = ready()
+    if bad:
+        return keep({"exit_code": 3, "error": bad, "files": {}}, name)
+    env = {**os.environ, "TPC_GIT_SHA": git_sha, "TPC_RESULTS": f"{REMOTE}/results"}
+    log, cache = {}, f"cache/states_{model.split('/')[-1].lower()}.pt"
+    if step("states", ["tpc.bench.states", "--model", model, "--out", cache], env, log):      # the head weights the verify gate replays with
+        return keep({**collect(log), "error": "capturing the states failed"}, name)
+    hf_cache.commit()
+    if step("head_check", ["tpc.bench.head_check", "--cache", cache], env, log):
+        return keep({**collect(log), "error": "the head gate failed: nothing was timed"}, name)
+    step("spec", ["tpc.e2e.run", "run", "--model", model, "--trace", "traces/gsm8k_heldout.jsonl", "--requests", str(requests), "--max-tokens", "512",
+                  "--rounds", str(rounds), "--arms", "stock,two-pass-target,two-pass", "--verify-arms", "two-pass,two-pass-target", "--cache", cache,
+                  "--serve-args", SPEC % (draft, tokens)], env, log)
+    hf_cache.commit()
+    return keep(collect(log), name)
+
+
 def bring_back(res: dict, name: str, t0: float, gpu: str) -> None:
     dest = ROOT / "results" / "cloud" / name
     for file, text in res["files"].items():
@@ -175,6 +220,25 @@ def retrieval(rows: int = 1048576, gpu: str = "L40S", minutes: int = 100):
     print(f"job {name}: if this client disappears, fetch the result with `modal run cloud/modal_jobs.py::fetch --name {name}`", flush=True)
     res = retrieval_job.with_options(gpu=gpu, timeout=minutes * 60).remote(rows, sha(), name)
     bring_back(res, name, t0, gpu)
+
+
+@app.local_entrypoint()
+def turned(rows: int = 1048576, gpu: str = "L40S", minutes: int = 60):
+    """The turned kernel on a Modal GPU. Needs the embeddings of an earlier `retrieval` run with the same --rows on the Volume."""
+    name = time.strftime(f"modal-turned-{gpu.lower()}-%Y%m%d-%H%M%S")
+    print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
+    t0 = time.time()
+    bring_back(turned_job.with_options(gpu=gpu, timeout=minutes * 60).remote(rows, sha(), name), name, t0, gpu)
+
+
+@app.local_entrypoint()
+def spec(model: str = "Qwen/Qwen3-4B", draft: str = "Qwen/Qwen3-0.6B", tokens: int = 3, requests: int = 512, rounds: int = 3, gpu: str = "L40S",
+         minutes: int = 120):
+    """Speculative decoding end to end on a Modal GPU (tpc.e2e.run with a draft model)."""
+    name = time.strftime(f"modal-spec-{gpu.lower()}-%Y%m%d-%H%M%S")
+    print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
+    t0 = time.time()
+    bring_back(spec_job.with_options(gpu=gpu, timeout=minutes * 60).remote(model, draft, tokens, requests, rounds, sha(), name), name, t0, gpu)
 
 
 @app.local_entrypoint()
