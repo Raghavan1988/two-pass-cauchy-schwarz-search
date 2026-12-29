@@ -19,6 +19,8 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -63,8 +65,55 @@ def ac_online(root: Path = Path("/sys/class/power_supply")) -> int | None:
 
 
 @contextlib.contextmanager
+def awake(why: str = "a GPU measurement is running"):
+    """
+    Keeps the machine from going to sleep while a measurement runs. A suspend with a job on the GPU does not come back: on
+    2026-12-29 a lid switch that fired for 3 s crashed the NVIDIA driver in the middle of a series (worklog). Two inhibitors are
+    held, neither of which needs root:
+        logind  `systemd-inhibit`        the lid switch, sleep and idle
+        gnome   `gnome-session-inhibit`  the desktop's own suspend when idle, which a logind inhibitor of the same user does not stop
+    One helper process holds both. It watches this process and lets go when this process ends, however it ends, so a killed run
+    cannot leave the machine unable to sleep. Yields the names of what is held: an empty list where there is no systemd (a
+    container, a cloud GPU), which is silent, and a printed note where there is one and it refused.
+    """
+    logind, gnome, tail = shutil.which("systemd-inhibit"), shutil.which("gnome-session-inhibit"), shutil.which("tail")
+    watch = [tail, f"--pid={os.getpid()}", "-f", "/dev/null"]              # ends when this process does
+    lock = [logind, "--what=handle-lid-switch:sleep:idle", "--mode=block", "--who=tpc", f"--why={why}"]
+    tries = []                                                          # both first; logind alone where there is no GNOME session
+    if logind and tail:
+        if gnome:
+            tries.append((["logind", "gnome"], lock + [gnome, "--inhibit", "suspend:idle", "--reason", why] + watch))
+        tries.append((["logind"], lock + watch))
+    proc, held = None, []
+    for names, cmd in tries:
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            continue
+        t0 = time.monotonic()
+        while p.poll() is None and time.monotonic() - t0 < 0.5:        # a refused inhibitor ends its helper at once
+            time.sleep(0.05)
+        if p.poll() is None:
+            proc, held = p, names
+            break
+    if tries and not held:
+        print("NOTE: no sleep inhibitor could be taken. If this machine suspends during the run (a lid switch, an idle timer), the run is lost.", flush=True)
+    try:
+        yield held
+    finally:
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)                      # the helper and what it started: its own process group
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+
+
+@contextlib.contextmanager
 def gpu_lock():
-    """Exclusive lock: two measurements on one GPU would time each other. Says so loudly when the machine runs on battery."""
+    """
+    Exclusive lock: two measurements on one GPU would time each other. Says so loudly when the machine runs on battery, and keeps
+    the machine awake for as long as the lock is held (`awake`).
+    """
     if ac_online() == 0:
         print("WARNING: this machine is ON BATTERY. A GPU on battery is throttled: timings from this run are not evidence. "
               "Records carry ac_online_min = 0.", flush=True)
@@ -74,7 +123,8 @@ def gpu_lock():
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError(f"another GPU job holds {LOCK}; run one measurement at a time") from None
-        yield
+        with awake():
+            yield
 
 
 @contextlib.contextmanager

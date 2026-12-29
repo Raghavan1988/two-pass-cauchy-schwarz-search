@@ -43,6 +43,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | Driver | 580.196.07 | The pinned torch is a CUDA 13 build and needs the 580 series or newer |
 | Power | The GPU runs at its 115 W cap under load | Unpinned, each implementation settles at its own clock. Record the clock; use `--clock` for an equal-clock comparison |
 | Mains power | The power cord has a loose contact, so the laptop can drop to battery without notice | Check `/sys/class/power_supply/AC0/online` (1 = mains) before every timed run and read `ac_online_min` in its record afterwards |
+| Sleep | A suspend with a job on the GPU crashes the NVIDIA driver, and the lid switch has reported "closed" for a few seconds on its own (2026-12-29) | Every benchmark that takes the GPU lock holds a lid and sleep inhibitor for as long as it runs (`awake` in `tpc/bench/common.py`). Wrap any other long GPU job in `systemd-inhibit --what=handle-lid-switch:sleep` |
 | sudo | Passwordless for `/usr/bin/nvidia-smi` only | `--clock` works. Nothing else may use sudo |
 | Python | 3.12 in `.venv/`, managed with `uv` | Never install into the system or a conda base environment |
 | Pins | torch 2.14.0, triton 3.8.0, vLLM 0.35.0, transformers 5.25.1 (`requirements.lock`) | The vLLM plugin refuses any other vLLM version |
@@ -68,7 +69,7 @@ tpc/indexer/search.py      IndexerIndex, the four configurations, synthetic tens
 tpc/head/kernel.py         the Triton output head (INT4 first pass, BF16 second pass)
 tpc/head/plugin/           vLLM 0.35.0 plugin (TPC_HEAD=1)
 tpc/head/step_timer/       in-server step timer plugin (TPC_STEP_TIMER=<file>)
-tpc/bench/common.py        run ids, append-only records, GPU lock, clock pin, monitor, CUDA-graph timing
+tpc/bench/common.py        run ids, append-only records, GPU lock, sleep inhibitor, clock pin, monitor, CUDA-graph timing
 tpc/bench/states.py        capture hidden states and head weights from a model (git-ignored output in cache/)
 tpc/bench/head_check.py    correctness gate of the Triton head
 tpc/bench/head_adversarial.py  adversarial suite for the Triton head
