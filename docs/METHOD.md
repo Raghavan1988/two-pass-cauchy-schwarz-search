@@ -226,3 +226,51 @@ That is where the head's speed-up comes from. If the native values are already F
 pass can save at most half, and an INT8 first pass saves nothing. Fewer bytes read is also not the same as less
 time: a kernel has to turn it into latency, which is why the README separates measured kernel time from modelled
 traffic.
+
+## 9. Turned axes with unequal bits
+
+`tpc/rotated.py` runs the first pass in other axes than the ones the data is stored in, and gives each group of
+turned dimensions its own number of bits (0, or 2 to 8). The native scorer and the second pass do not change:
+survivors are scored with the original `x` and `w` by `tpc/arith.py`. So "exact" keeps its meaning from section 4.
+
+**Why turn.** The bound of section 2 is a sum over groups of `‖x_g‖ · r_g`. In the stored axes a query is spread
+over all groups alike, so every group needs the same precision. In axes fitted to queries (the eigenvectors of their
+uncentred second moment, strongest first) a few groups carry most of each query's length. Those groups get more
+bits; the others get few or none. A group with 0 bits is not stored, and its whole length is its error.
+
+**The identity.** Let `V` be any K × K matrix and `u` any vector. In real arithmetic
+
+```
+x · w  =  (Vᵀx) · u  +  x · (w − V u)
+```
+
+Nothing is assumed about `V`: it need not be a rotation, orthogonal or invertible. `u` is defined as the FP64 numbers
+that were computed and stored when the index was built (the computed `w V`), so no claim is made about how accurately
+they were computed either. Whatever `V u` misses of `w` is measured and paid for in the last term. A poor `V`, a poor
+`u` or a poor bit plan makes the interval wider. None of them can make it wrong.
+
+**The bound.** With `z = Vᵀx`, `û` the low-bit copy of `u`, `z̃` the FP32 numbers the first pass really uses for `z`,
+and `a` the computed first-pass score `z̃ · û`:
+
+| Term | Covers |
+|---|---|
+| `Σ_g ‖z̃_g‖ · ‖u_g − û_g‖` | What the low-bit copy lost: Cauchy–Schwarz per group of turned dimensions. For a group with 0 bits the second factor is `‖u_g‖`. |
+| `‖z − z̃‖ · ‖u‖` | Turning the query in floating point. `‖z − z̃‖` is bounded per query from `1.01 · K · 2⁻⁵³ · (|x|ᵀ|V|)_j` for the FP64 product, plus `2⁻²⁴ · |z̃_j|` and `2⁻¹⁴⁹` for rounding it to FP32. |
+| `‖x‖ · ‖w − V u‖` | `V u` is not exactly `w`. The residual is computed in FP64 per row, and `1.01 · (K + 1) · 2⁻⁵³ · (|w| + |u|ᵀ|V|ᵀ)` is added to each entry for the rounding of that computation. |
+| `(⌈log2 K⌉ + 1) · u_acc · ‖x‖ · ‖w‖` | Rounding inside the native tree sum, as in section 5. |
+| `1.01 · K · 2⁻²⁴ · ‖z̃‖ · ‖û‖` | Rounding inside the first pass: an FP32 dot product in any order. |
+| `K · 2⁻¹⁴⁸`, widening by `1 + 2⁻³⁰`, one FP64 step outwards | As in section 5. |
+
+All norms are rounded up. `K` is limited to 4,096, which the `1.01` factors assume.
+
+**What it costs.** One K × K matrix read per batch (8 K² bytes in FP64 here), K² multiply-adds per query to turn it,
+and per row three FP32 slack values next to the codes. The fit needs queries: the axes and the bit plan must come
+from other queries than the ones a study searches.
+
+**Tests** (`tests/test_rotated.py`): the interval encloses the native score for fitted axes, block-wise axes, a
+random non-orthogonal matrix, an ill-conditioned one, a matrix stored in single precision and the zero matrix, for
+FP32 and BF16 data and for bit plans from "nothing stored" to 8 bits; on queries built from the copy's own error
+vectors; at input scales from 2⁻⁶⁰ to 2⁶⁰. The search equals the full scan for k = 1, 5, N and above N, with ties
+and non-finite queries. Removing the copy-error term or the residual term is caught.
+
+This is a PyTorch reference that counts work. It has no kernel, so it supports no claim about time.
