@@ -175,8 +175,15 @@ models bytes read; it is an FP32 probe **without rounding terms, so it certifies
   average: 1.16× and 1.28×), because the middle level must cover the survivors of every row in the batch.
 - The rotation itself is cheap: 4–5 µs per call in blocks of 128, 20–27 µs dense, at a pinned 1,260 MHz
   (`headturn-20261228-233535-3c96aa`).
-- **Not built**: the head is about 0.5 ms of a 16 ms step, so 18% fewer bytes is at best about 0.6% of the time per
-  token. Rotations and unequal bit budgets are prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)).
+- **Tried with a kernel, and slower.** The kernel built for retrieval (`tpc/head/turned.py`: fitted axes, 4 bits for
+  the leading groups, nothing for the rest) was run on this head with real hidden states
+  (`turned-20261229-152145-5f3dcd`, laptop GPU, gate passed in every setting). Its best setting, 14 of 20 groups,
+  takes 591 µs at batch 1 and 1,836 µs at batch 16, against 439 and 510 µs for the 4-bit head and 1,467 and 1,483 µs
+  for the BF16 head. Leaving 6 of 20 groups unread raises the re-scored blocks from 11 to about 770 per token: hidden
+  states concentrate far less than the retrieval queries did. The output head keeps the plain 4-bit first pass.
+- A kernel with unequal widths per group, which the 18% above relies on, is **not built**: the head is about 0.5 ms
+  of a 16 ms step, so 18% fewer bytes is at best about 0.6% of the time per token. Rotations and unequal bit budgets
+  are prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)).
 
 ## Speculative verification
 

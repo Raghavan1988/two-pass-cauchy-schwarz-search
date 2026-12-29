@@ -556,3 +556,28 @@ Tests: 469 passed, 3 skipped locally after the series. The plugin was changed af
 do not alter serving (the version check now precedes the new imports; a missing speculator is tolerated when counters
 are written). Records made on Modal and locally carry `1a47a00-dirty`: the runs came before the commit. README, AGENTS.md, ROADMAP.md
 and results/README.md now carry these results. Not done: the rotation test on the sparse-attention indexer.
+
+## 2026-12-29 — the turned kernel on the Qwen3-4B output head: a loss
+
+`turned-20261229-152145-5f3dcd`, laptop GPU, on mains (`ac_online_min` 1, 0 battery samples), clock not pinned (about
+1,050 to 1,725 MHz across settings). Captured hidden states and head weights of Qwen3-4B (151,936 × 2,560, 20 groups
+of 128); axes fitted on the 7,162 states of the first half of the questions, the other 7,224 searched. Gate PASS in
+all 11 settings at batch 1, 8 and 16.
+
+| First pass | Bytes | Blocks re-scored, mean of 9,496 | Batch 1 / 8 / 16, µs |
+|---|---|---|---|
+| BF16 head | | | 1,466.5 / 1,440.1 / 1,483.0 |
+| Two-pass, 4 bits | 1.00× | 11.1 | 439.1 / 494.5 / 510.4 |
+| Turned, 14 of 20 groups, mixed | 0.71× | 769.1 | 591.1 / 1,166.8 / 1,836.3 |
+| Turned, 10 of 20 groups, mixed | 0.51× | 2,758.1 | 823.8 / 2,043.0 / 3,136.2 |
+| Turned, 6 of 20 groups, mixed | 0.32× | 5,445.0 | 985.9 / 2,636.1 / 4,110.2 |
+
+Every turned setting is slower than the 4-bit head at every batch size, and all but the 14-group one are slower than
+the plain BF16 head at batch 8 and 16. The hidden states do not concentrate enough: leaving 6 of 20 groups unread
+raises the re-scored blocks from 11 to about 770, where in retrieval leaving 4 of 6 unread raised them from 14 to 96.
+The kernel stores 4 bits or nothing per group; unequal widths, which the earlier FP32 probe relied on, have no kernel.
+Decision: the output head keeps the plain 4-bit first pass. The report line of `tpc.bench.turned` said "captured
+embeddings" for every input; it now prints the record's source.
+
+Mains check with the user at 15:36: with the cord pulled `AC0/online` read 0 and the battery "Discharging"; replugged, 1 and
+"Not charging" at 99%. A full battery shows no charging symbol on the desktop. No run was going.

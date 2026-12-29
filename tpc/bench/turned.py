@@ -109,7 +109,7 @@ def report(rid: str | None) -> None:
         print("no such run")
         return
     work = {r["impl"]: r for r in recs if r["record"] == "work"}
-    print(f"\n{rid}  {recs[0]['gpu_name']}  {recs[0]['n']} rows x {recs[0]['k']}  captured embeddings; median of the rounds, microseconds per call")
+    print(f"\n{rid}  {recs[0]['gpu_name']}  {recs[0]['n']} rows x {recs[0]['k']}  captured: {recs[0]['states'][:70]}\nmedian of the rounds, microseconds per call")
     for m in sorted({r["m"] for r in recs if r["record"] == "kernel"}):
         t = {}
         for r in recs:
