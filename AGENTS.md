@@ -46,7 +46,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | sudo | Passwordless for `/usr/bin/nvidia-smi` only | `--clock` works. Nothing else may use sudo |
 | Python | 3.12 in `.venv/`, managed with `uv` | Never install into the system or a conda base environment |
 | Pins | torch 2.14.0, triton 3.8.0, vLLM 0.35.0, transformers 5.25.1 (`requirements.lock`) | The vLLM plugin refuses any other vLLM version |
-| Cloud | Modal CLI configured. No RunPod tooling installed | `cloud/modal_app.py` passed its smoke test on an L4 (2026-12-28); `cloud/runpod_bootstrap.sh` is written and untested |
+| Cloud | Modal CLI configured. No RunPod tooling installed | `cloud/modal_app.py` passed its smoke test on an L4 (2026-12-28, and again 2026-12-29 with the image built from `requirements.lock`); `cloud/runpod_bootstrap.sh` is written and untested |
 
 ## Repo layout
 

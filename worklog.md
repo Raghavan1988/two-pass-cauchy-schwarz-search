@@ -392,3 +392,29 @@ audit after the fact, not a measurement: the records of that day carry no power-
 CPU replay ran today, nothing timed.
 
 `python -m pytest -q`: 283 passed, 3 skipped.
+
+## 2026-12-29 — the four bugs from the outside reviews, fixed
+
+| Bug | Fix | Test |
+|---|---|---|
+| With a mask, `tpc/select.py` could return a masked id when a bound overflowed on the way to FP32 (ids `[[0]]` for `[[1]]`, `n_reject = -1`, no fallback) | Masked candidates are excluded by id at every step, not by a score of −∞. A row with any non-finite end on a valid candidate takes the full scan and is counted. `tpc/indexer/search.py` checks finiteness after the rounding to FP32. A non-finite tighter bound is ignored | The reviews' case for both rules, and a direct test of `tpc/select.py`; both fail on the old code |
+| The Triton head gave wrong ids for non-contiguous weights | `pack()` refuses anything but a contiguous BF16 matrix. It does not copy | Transposed, strided and FP32 weights are refused; fails on the old code. The review's GPU case: refused, and 0 of 16 wrong after `.contiguous()` |
+| The suite ran on after a failed gate | Every step names the steps it rests on (`NEEDS` in `tpc/bench/suite.py`) and is held back, with a record, when one of them failed or did not run | The order and the outcome for three failing steps; a dry run with a failing `head_adversarial` held back `head_bench`, `spec` and `e2e` |
+| The Modal image installed eight direct pins | It installs `requirements.lock` (all but the Modal client) and the function compares the installed versions with the lock before anything runs | See the Modal run below |
+
+Checks:
+
+- `python -m pytest -q`: 290 passed, 3 skipped.
+- Local smoke suite on mains power, no model: all steps and gates passed (`suite-20261229-081240-f203f2`).
+- Modal L4 smoke test with vLLM, run because the image cannot be tested any other way (the standing exception
+  for the smoke test; 979 s on the client's clock, roughly $0.20 at the list price, an estimate):
+  - First attempt (`results/cloud/modal-l4-20261229-081605/`, 47 s): 209 of 209 locked packages installed at the
+    locked version. The tests failed: my new test read `cloud/modal_app.py`, which the image does not carry. The
+    suite held back all ten later steps. The test now skips where `cloud/` is absent.
+  - Second attempt (`results/cloud/modal-l4-20261229-083249/`): Modal preempted the container during the vLLM step
+    and restarted the function. The second start passed all 11 steps (`suite-20261229-162227-5423bf`): 289 tests
+    passed and 4 skipped, every gate PASS, TPOT p50 6.047 ms stock against 5.144 ms two-pass (one run per arm, a
+    smoke test, not a benchmark), verify 0 of 1,024 tokens differ, gate PASS (`e2egate-20261229-163246-1e7be3`).
+
+Not rerun: the synthetic indexer study. The fix changes only rows with a mask or a non-finite bound, and that study
+has neither, but this was reasoned, not measured again at full size (the smoke-size study passed its gate).

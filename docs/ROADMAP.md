@@ -66,9 +66,9 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 
 ## 5. Across applications
 
-- [ ] Open bugs from the outside reviews: a masked id can be returned by `tpc/select.py` and
-      `tpc/indexer/search.py`; the Triton head gives wrong ids for non-contiguous weights; the suite continues after
-      a failed gate; the Modal image installs direct pins, not `requirements.lock`.
+- [x] The four bugs from the outside reviews: masked ids are excluded by id and a non-finite bound is a counted
+      fallback; the Triton head refuses non-contiguous weights; the suite holds back every step behind a failed
+      gate; the Modal image installs `requirements.lock` and checks it.
 - [ ] One kernel family instead of a head kernel reused for retrieval: screen, seed, re-score and pick are the same
       four stages everywhere.
 - [ ] Tighter bounds than plain Cauchy–Schwarz per group: smaller bound groups, rotations before quantization,

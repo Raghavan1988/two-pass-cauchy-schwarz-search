@@ -331,7 +331,15 @@ This is a smoke test: one 2-second round per setting and one server run per arm.
 and passes its gates on a second GPU and driver. The speed figures are indications, not a benchmark. Its records
 carry the git id `7a1c2c5-dirty` because the run was started before the code was committed.
 
-The app uploads only `tpc/`, `tests/`, `traces/` and `pyproject.toml`, keeps a Hugging Face download cache in a
+**Rerun on 2026-12-29 after four bug fixes**, with the image now built from `requirements.lock`: all 11 steps and
+every gate passed again (`suite-20261229-162227-5423bf`, files in `results/cloud/modal-l4-20261229-083249/`), and
+209 of 209 locked packages were installed at the locked version. The verify run compared 1,024 tokens with vLLM's
+own head, 0 differed, and the gate passed (`e2egate-20261229-163246-1e7be3`). Modal preempted the first container
+during the vLLM step and started the function again; the records are those of the second start. An earlier attempt
+(`results/cloud/modal-l4-20261229-081605/`) failed in a new test of mine, and the suite then held back the other ten
+steps, as it now should.
+
+The app uploads only `tpc/`, `tests/`, `traces/`, `pyproject.toml` and `requirements.lock`, keeps a Hugging Face download cache in a
 Modal Volume, and writes the result files back to `results/cloud/`. A full run on a larger GPU costs real money:
 
 ```bash
@@ -368,9 +376,8 @@ hour and is billed for as long as it exists.
 - **Tail latency** of the two-pass head is wider than the plain head's.
 - **Not the same tokens as vLLM.** Exact means the pinned scorer's ids. Against vLLM's matmul head 4 of 292,727
   tokens differed.
-- **Known open bugs** outside the measured paths: with a mask, `tpc/select.py` can return a masked id; the Triton
-  head gives wrong ids for non-contiguous weights (call `.contiguous()` first); the suite continues after a failed
-  gate; the Modal image installs direct pins, not `requirements.lock`.
+- **The head kernel refuses weights that are not a contiguous BF16 matrix.** It does not copy them; pass
+  `w.contiguous()`.
 - **Accuracy evidence is one run per head** on one dataset.
 - **Not new.** See [docs/PRIOR_ART.md](docs/PRIOR_ART.md) before citing or building on this.
 

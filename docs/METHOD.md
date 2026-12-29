@@ -75,6 +75,20 @@ The seeded rule usually gets a higher floor from few native scores. Which one ne
 Both rules use strict comparisons. A bound never settles a tie: tied candidates are scored natively and the lower id
 wins, the same rule the full scan uses (`tpc/arith.py: rank`).
 
+### Masks and bounds that are not finite
+
+A row may be allowed only some of the candidates (a mask). Two rules keep that sound:
+
+- **Masked candidates are excluded by id**, at every step: they cannot be seeds, survivors, accepted or rejected
+  candidates. They are not marked with a score of −∞, because a valid candidate whose score or bound is also −∞
+  would tie them, and a strict comparison never breaks a tie.
+- **A bound that is not a finite number certifies nothing.** The check is made after the last conversion: an
+  interval that is finite in FP64 can become infinite when it is rounded to FP32. A row with any such end on a valid
+  candidate takes the full native scan of its valid candidates and is counted as a fallback.
+
+Both were found by outside review on one case (query 10¹⁰, head weight −10³⁰, key 0 masked): the old code returned
+the masked key and reported −1 rejected candidates. It is now a test.
+
 ## 4. What "exact" means here
 
 "Exact" always means: **the same ids as one pinned native scorer with one pinned tie rule.** It is worth keeping five
