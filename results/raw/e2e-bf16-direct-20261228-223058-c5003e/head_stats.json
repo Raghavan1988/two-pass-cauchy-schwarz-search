@@ -1,0 +1,1 @@
+{"head": "bf16", "two_pass_steps": 3807, "two_pass_rows": 29132, "fallback_steps": 6, "verify": false, "verify_rows": null, "verify_mismatches": null}
