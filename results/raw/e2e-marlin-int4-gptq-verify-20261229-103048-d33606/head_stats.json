@@ -1,0 +1,1 @@
+{"head": "marlin-int4-gptq", "two_pass_steps": 19532, "two_pass_rows": 154441, "fallback_steps": 6, "verify": true, "verify_rows": 154441, "verify_mismatches": 1037}
