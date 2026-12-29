@@ -21,13 +21,28 @@ Checks made before any timing is read, and stored in the record:
   measured window. `head_rows` is the number of tokens the arm's head produced in that window, next to `output_tokens`.
 --verify-arms adds one more server per named arm with TPC_HEAD_VERIFY=1: vLLM's own head runs next to the arm's head on
 every step and different tokens are counted, over the measured requests only (warm-up is subtracted). Those runs are for
-correctness and accuracy and are never timed. For two-pass any different token fails the run. For marlin-int4 the count is
-the result. The answers of a verify run come from the arm's own head.
+correctness and accuracy and are never timed. The answers of a verify run come from the arm's own head. Two checks follow:
+
+  Check A, a number, never pass or fail: how many compared tokens differ from vLLM's own head. It is printed and recorded for
+      every verify arm. It cannot be demanded to be zero: vLLM's matmul adds the same products in another order, and a score
+      next to a rounding midpoint can round the other way (docs/METHOD.md, "The serving gate").
+  Check B, the gate, for the arms whose promise is the pinned native scorer (two-pass): every token that differed is scored
+      again on the CPU with the arithmetic of tpc/arith.py (exact products, fixed tree sum, one rounding to the native type,
+      lower id on a tie). GATE PASS only if the arm's head returned the pinned scorer's token in every one of them, and only
+      if every differing token was saved: the plugin keeps a limited number of cases, and a run with more differing tokens
+      than saved cases is GATE FAIL, never a pass on a sample. Without the head weights (--cache, by default
+      cache/states_<model>.pt) the gate is GATE NOT RUN, which also ends the command with an error.
+      marlin-int4 is approximate and bf16-direct is vLLM's own arithmetic: for those the count of Check A is the result.
+
+The gate runs on the CPU after the last server has stopped and the GPU lock and clock are released, so it cannot touch a timed
+run. Timed runs never compute a second head and never save cases: all of that sits behind TPC_HEAD_VERIFY=1 in the plugin.
 
 When the trace has reference answers, every run is also scored (tpc/e2e/score.py).
 
     python -m tpc.e2e.run run --model Qwen/Qwen3-4B [--trace traces/gsm8k_200.jsonl] [--requests 64] [--concurrency 8] [--rounds 2]
                               [--max-tokens 256] [--arms stock,two-pass] [--verify | --verify-arms two-pass,marlin-int4]
+                              [--cache cache/states_qwen3-4b.pt]
+    python -m tpc.e2e.run replay --run <verify run id> [--cache <states file>]     # the gate again, on a recorded verify run (CPU)
     python -m tpc.e2e.run report [--series <id>]
 """
 from __future__ import annotations
@@ -48,7 +63,8 @@ OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
 HEAD = {"stock": None, "two-pass": "1", "marlin-int4": "marlin-int4", "bf16-direct": "bf16"}       # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
-SAME_TOKEN = ("two-pass", "bf16-direct")                 # arms that must give vLLM's token: a verify mismatch fails the run
+PINNED = ("two-pass",)                                   # arms that promise the pinned native scorer's token: Check B gates them
+GATES = RESULTS / "e2e_replay.jsonl"
 METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p50", "TTFT p50"), ("step_ms_median", "decode step"),
            ("tokens_per_s", "tokens/s"))
 
@@ -127,7 +143,10 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     period = decode_steps(steps, a.concurrency)
     tokens = sum(r["completion_tokens"] or 0 for r in recs)
     kv = re.search(r"GPU KV cache size: ([\d,]+) tokens", log.read_text(errors="replace"))
+    power = mon.summary(t0, t1)
     why = [w for bad, w in ((len(good) != len(recs), f"{len(recs) - len(good)} requests failed"),
+                            (not verify and bool(power.get("on_battery_samples")),          # a verify run is not timed: battery does not matter
+                             f"on battery for {power.get('on_battery_samples')} of {power['monitor_samples']} samples: the timing is not evidence"),
                             (bool(head) and not window["two_pass_rows"], f"the {arm} server never used its head")) if bad]
     rec = {"run_id": rid, "series": series, "kind": "e2e", "arm": arm, "head": st.get("head") or ("stock" if not head else arm), "verify": verify,
            "round": rnd, "valid": not why, "why_invalid": why, "model": a.model, "requests": len(recs), "concurrency": a.concurrency, "mode": a.mode,
@@ -144,7 +163,7 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
            "scored": len(scored), "correct": sum(r["correct"] for r in scored), "no_answer": sum(r["answer"] is None for r in scored),
            "length_stops": sum(r["finish_reason"] == "length" for r in recs),
            "stops_at_limit": sum(r["finish_reason"] == "stop" and r["completion_tokens"] >= limit.get(r["id"], 1 << 30) for r in recs), "wrong_ids": [r["id"] for r in scored if not r["correct"]],
-           "answers": {r["id"]: r["text_sha256"] for r in recs}, **mon.summary(t0, t1), **environment()}
+           "answers": {r["id"]: r["text_sha256"] for r in recs}, **power, **environment()}
     append(OUT, rec)
     step = f"{rec['step_ms_median']:.3f}" if period else "n/a"
     acc = f"  correct {rec['correct']}/{rec['scored']}" if scored else ""
@@ -164,14 +183,18 @@ def run(a) -> int:
         raise SystemExit(f"unknown arm(s) {unknown}: timed arms are {list(HEAD)}, verify arms are those except stock")
     series = run_id("e2e")
     items = [json.loads(x) for x in trace.read_text().splitlines()][:a.requests]
-    ok = True
+    ok, checked = True, []
     with gpu_lock(), locked_clock(a.clock):
         for rnd in range(a.rounds):
             for arm in order(arms, rnd):
                 ok &= one(a, arm, series, rnd, items, trace)["valid"]
         for arm in checks:
             v = one(a, arm, series, -1, items, trace, verify=True)
-            ok &= v["valid"] and (arm not in SAME_TOKEN or v["verify_mismatches"] == 0)
+            ok &= v["valid"]
+            checked.append(v)
+    for v in checked:                                                # on the CPU, after the servers, the GPU lock and the clock pin
+        if v["arm"] in PINNED:
+            ok &= gate(v, a.cache)["gate"] == "PASS"
     report(series)
     return int(not ok)
 
@@ -187,47 +210,113 @@ def _compare(timed: list[dict], mid: dict, base: str, arm: str) -> str:
     return f"{arm} against {base}: " + ", ".join(out)
 
 
-def replay(a) -> int:
-    """
-    Explains the tokens of a verify run on which the two-pass head and vLLM's own head disagreed. The plugin saves every such step
-    (`mismatches.pt` next to the run's counters). Each case is scored again on the CPU, over the whole vocabulary, with the pinned
-    native scorer of tpc/arith.py (exact products, fixed tree sum, one rounding, lower id on a tie) and in FP64.
+def default_cache(model: str) -> Path:
+    return REPO / "cache" / f"states_{model.split('/')[-1].lower()}.pt"
 
-    GATE PASS means the two-pass head returned the pinned scorer's token in every case. The disagreement is then one of arithmetic:
-    vLLM's matmul adds in another order and rounds a score the other way. GATE FAIL means a candidate was ruled out wrongly.
-    """
+
+def _weights(cache, model: str):
+    """The head weights for the replay and what they come from, or (None, why not). A states file of another model is refused."""
+    import torch
+
+    path = Path(cache) if cache else default_cache(model)
+    if not path.exists():
+        return None, f"no head weights: {path} does not exist (capture it with tpc.bench.states, or pass --cache)"
+    d = torch.load(path, map_location="cpu")
+    src = str(d.get("src", ""))
+    if src.split(",")[0].strip() != model:
+        return None, f"no head weights: {path} holds the head of '{src.split(',')[0].strip()}', the run served '{model}'"
+    return (d["w"], src), ""
+
+
+def replay_case(c: dict, w) -> dict:
+    """One differing token, scored again over the whole vocabulary with the pinned native scorer and, for information, in FP64."""
     import torch
 
     from tpc.arith import Arith, native_dot, rank
 
-    path = RESULTS / "raw" / a.run / "mismatches.pt"
-    if not path.exists():
-        raise SystemExit(f"{path} does not exist: the run had no mismatch, or it was not a two-pass verify run")
-    cases = torch.load(path, map_location="cpu")
-    d = torch.load(a.cache, map_location="cpu")
-    w, ar, rid, same = d["w"], Arith.for_dtype(d["w"].dtype), run_id("e2ereplay"), 0
-    out = RESULTS / "e2e_replay.jsonl"
+    ar = Arith.for_dtype(w.dtype)
+    x = c["x"][c["row"]][None]
+    acc = native_dot(x, w, ar)[0]                                      # exact products, fixed tree sum: before the rounding
+    score = ar.round(acc).float()                                      # the pinned native score: one rounding to the native type
+    pick = int(rank(score, 1)[0])                                      # the tie rule: lower id
+    exact = torch.cat([w[i:i + 16384].double() @ x[0].double() for i in range(0, len(w), 16384)])
+    ours, ref = c["ours"], c["ref"]
+    logits = c.get("ref_logits") or (None, None)
+    return {"batch": c["m"], "row": c["row"], "two_pass_token": ours, "vllm_token": ref, "pinned_token": pick, "fp64_token": int(exact.argmax()),
+            "two_pass_equals_pinned": pick == ours, "tied_at_the_top": (score == score.max()).nonzero()[:, 0].tolist(),
+            "pinned_score": {"two_pass": float(score[ours]), "vllm": float(score[ref])},
+            "before_rounding": {"two_pass": float(acc[ours]), "vllm": float(acc[ref])},
+            "fp64_score": {"two_pass": float(exact[ours]), "vllm": float(exact[ref])},
+            "vllm_logits": {"two_pass": logits[1], "vllm": logits[0]}}
+
+
+def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) -> dict:
+    """
+    Check B for one verify run of an arm in PINNED. `r` is the run's record. Returns and appends one `e2e_verify_gate` record:
+
+      PASS      every token that differed from vLLM's own head was saved, and in each one the arm's head returned the pinned
+                native scorer's token. A run without any differing token passes with nothing to replay.
+      FAIL      a saved case in which the head did not return the pinned scorer's token, or more differing tokens than saved
+                cases (the plugin keeps a limited number): a sample is never enough to pass.
+      NOT RUN   the run is not a valid verify run with complete counters, or the head weights are missing. Not a pass.
+
+    The plugin's counters and its saved cases both cover the server's whole life, warm-up included, so the cases are compared with
+    the total count and all of them are replayed. Check A (`differ` of `compared`, the measured window) is carried along as a number.
+    """
+    import torch
+
+    raw = raw or RESULTS / "raw" / r["run_id"]
+    out = out or GATES
+    rid = run_id("e2egate")
+    g = {"run_id": rid, "kind": "e2e_verify_gate", "source_run": r["run_id"], "arm": r["arm"], "model": r["model"],
+         "compared": r.get("verify_rows"), "differ": r.get("verify_mismatches"), "differ_whole_run": None, "cases_saved": 0, "cases_replayed": 0,
+         "equal_pinned": 0, "covered": False, "gate": "NOT RUN", "why": "", "weights": None}
+
+    def done(verdict: str, why: str) -> dict:
+        g.update(gate=verdict, why=why)
+        append(out, {**g, **environment()})
+        share = f" ({100 * g['differ'] / g['compared']:.4f}%)" if g["compared"] else ""
+        print(f"{rid}: check A (a number, not a gate): {g['differ']} of {g['compared']} compared tokens differ from vLLM's own head{share}")
+        print(f"{rid}: check B: GATE {verdict}: {why} [{r['arm']}, {r['run_id']}]", flush=True)
+        return g
+
+    if r["arm"] not in PINNED:
+        return done("NOT RUN", f"{r['arm']} does not promise the pinned scorer's token: its count against vLLM's head is the result")
+    if not r.get("verify") or not r.get("valid", True) or r.get("verify_rows") is None or r.get("verify_mismatches") is None:
+        return done("NOT RUN", "not a valid verify run with complete counters")
+    total = _stats(raw / "head_stats.json").get("verify_mismatches")
+    total = r["verify_mismatches"] if total is None else max(total, r["verify_mismatches"])
+    path = raw / "mismatches.pt"
+    cases = torch.load(path, map_location="cpu") if path.exists() else []
+    g.update(differ_whole_run=total, cases_saved=len(cases), covered=len(cases) >= total)
+    if total == 0 and not cases:
+        return done("PASS", "no token differs from vLLM's own head, so there is nothing to replay")
+    w, why = _weights(cache, r["model"])
+    if w is None:
+        return done("FAIL" if not g["covered"] else "NOT RUN",
+                    (f"NOT FULLY COVERED: {total} tokens differ and {len(cases)} cases were saved; and " if not g["covered"] else "") + why)
+    g["weights"] = w[1]
     for n, c in enumerate(cases):
-        x = c["x"][c["row"]][None]
-        acc = native_dot(x, w, ar)[0]                                  # exact products, fixed tree sum: before the rounding
-        score = ar.round(acc).float()                                  # the pinned native score
-        pick = int(rank(score, 1)[0])
-        exact = torch.cat([w[i:i + 16384].double() @ x[0].double() for i in range(0, len(w), 16384)])
-        ours, ref = c["ours"], c["ref"]
-        same += pick == ours
-        rec = {"run_id": rid, "kind": "e2e_mismatch_replay", "source_run": a.run, "case": n, "batch": c["m"], "row": c["row"],
-               "two_pass_token": ours, "vllm_token": ref, "pinned_token": pick, "fp64_token": int(exact.argmax()),
-               "two_pass_equals_pinned": pick == ours, "tied_at_the_top": (score == score.max()).nonzero()[:, 0].tolist(),
-               "pinned_score": {"two_pass": float(score[ours]), "vllm": float(score[ref])},
-               "before_rounding": {"two_pass": float(acc[ours]), "vllm": float(acc[ref])},
-               "fp64_score": {"two_pass": float(exact[ours]), "vllm": float(exact[ref])},
-               "vllm_logits": {"two_pass": c["ref_logits"][1], "vllm": c["ref_logits"][0]}, "weights": d["src"], **environment()}
-        append(out, rec)
-        print(f"case {n}: two-pass {ours}, vLLM {ref}, pinned scorer {pick}, FP64 {rec['fp64_token']} | before rounding {acc[ours]:.6f} against "
-              f"{acc[ref]:.6f} | pinned {score[ours]:g} against {score[ref]:g} | vLLM's logits {c['ref_logits'][1]:g} against {c['ref_logits'][0]:g}")
-    ok = same == len(cases)
-    print(f"{rid}: {'GATE PASS' if ok else 'GATE FAIL'}: the two-pass head equals the pinned native scorer in {same} of {len(cases)} cases of {a.run}")
-    return int(not ok)
+        rec = replay_case(c, w[0])
+        g["cases_replayed"] += 1
+        g["equal_pinned"] += rec["two_pass_equals_pinned"]
+        append(out, {"run_id": rid, "kind": "e2e_mismatch_replay", "source_run": r["run_id"], "case": n, **rec, "weights": w[1], **environment()})
+        b, s, lg = rec["before_rounding"], rec["pinned_score"], rec["vllm_logits"]
+        print(f"case {n}: {r['arm']} {rec['two_pass_token']}, vLLM {rec['vllm_token']}, pinned scorer {rec['pinned_token']}, FP64 {rec['fp64_token']} | "
+              f"before rounding {b['two_pass']:.6f} against {b['vllm']:.6f} | pinned {s['two_pass']:g} against {s['vllm']:g} | "
+              f"vLLM's logits {lg['two_pass']} against {lg['vllm']}")
+    said = f"the head equals the pinned native scorer in {g['equal_pinned']} of {len(cases)} replayed cases"
+    if not g["covered"]:
+        return done("FAIL", f"NOT FULLY COVERED: {total} tokens differ and only {len(cases)} cases were saved; {said}")
+    return done("PASS" if g["equal_pinned"] == len(cases) else "FAIL", f"{said}; all {total} differing tokens were saved")
+
+
+def replay(a) -> int:
+    """The gate again for a recorded verify run: nothing is served, the saved cases are scored on the CPU."""
+    rows = [r for r in map(json.loads, OUT.read_text().splitlines()) if r.get("run_id") == a.run]
+    if not rows:
+        raise SystemExit(f"no record of run {a.run} in {OUT}")
+    return int(gate(rows[-1], a.cache)["gate"] != "PASS")
 
 
 def report(series: str | None) -> None:
@@ -284,6 +373,10 @@ def report(series: str | None) -> None:
             name = r["arm"] + (" verify" if r["verify"] else f" round {r['round']}")
             f = "" if r is ref else "{} / {} (p = {:.2f})".format(*score.flips(ref["wrong_ids"], r["wrong_ids"]))
             print(f"{name:<26} {r['correct']:>5} of {r['scored']:<4} {100 * r['correct'] / r['scored']:>6.1f}% {r['no_answer']:>10} {r['length_stops']:>13}   {f}")
+    gates = {}                                                       # per verify run: the latest verdict; a NOT RUN never hides a PASS or FAIL
+    for g in (map(json.loads, GATES.read_text().splitlines()) if GATES.exists() else ()):
+        if g.get("kind") == "e2e_verify_gate" and (g["gate"] != "NOT RUN" or gates.get(g["source_run"], g)["gate"] == "NOT RUN"):
+            gates[g["source_run"]] = g
     for r in rows:
         if r["verify"]:
             if r.get("verify_rows") is None:                         # records made before the counters were complete
@@ -293,6 +386,13 @@ def report(series: str | None) -> None:
             share = f" ({100 * r['verify_mismatches'] / r['verify_rows']:.4f}%)" if r["verify_rows"] else ""
             print(f"verify run ({r['arm']}): {r['verify_mismatches']} of {r['verify_rows']} compared tokens differ from vLLM's own head{share}")
             print(f"  compared: {_covered(r, 'verify_rows')}")
+            g = gates.get(r["run_id"])
+            if g:
+                print(f"  check B, the gate ({g['run_id']}): GATE {g['gate']}: {g['why']}")
+            elif r["arm"] in PINNED:
+                print(f"  check B, the gate: not run for this record (python -m tpc.e2e.run replay --run {r['run_id']})")
+            else:
+                print(f"  {r['arm']} is not gated on the pinned scorer: the count above is its result")
         if not r["valid"]:
             print(f"INVALID {r['run_id']}: {'; '.join(r['why_invalid'])}")
     clocks = [r["clock_mhz_mean"] for r in timed if r.get("clock_mhz_mean") is not None]
@@ -303,8 +403,8 @@ def report(series: str | None) -> None:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("cmd", choices=("run", "report", "replay"))
-    p.add_argument("--run", help="replay: the id of a two-pass verify run with mismatches")
-    p.add_argument("--cache", help="replay: captured states file that holds the same head weights")
+    p.add_argument("--run", help="replay: the id of a recorded verify run")
+    p.add_argument("--cache", help="states file with the served model's head weights, for the gate (default: cache/states_<model>.pt)")
     p.add_argument("--model", default="Qwen/Qwen3-4B")
     p.add_argument("--trace", default=str(TRACE))
     p.add_argument("--requests", type=int, default=64)
@@ -325,8 +425,8 @@ def main() -> None:
     if a.cmd == "report":
         return report(a.series)
     if a.cmd == "replay":
-        if not (a.run and a.cache):
-            raise SystemExit("replay needs --run <verify run id> and --cache <states file with the head weights>")
+        if not a.run:
+            raise SystemExit("replay needs --run <verify run id> (and --cache <states file> unless cache/states_<model>.pt exists)")
         sys.exit(replay(a))
     sys.exit(run(a))
 

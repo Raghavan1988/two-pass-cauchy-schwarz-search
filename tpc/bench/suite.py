@@ -42,7 +42,7 @@ def steps(tier: str, model: str | None, e2e: bool) -> list[tuple[str, list[str]]
     out += [("indexer", PY + ["tpc.bench.indexer", "run"] + (["--n", "8192", "--m", "4", "--bits", "4,8", "--structure", "0,0.8"] if smoke else [])),
             ("retrieval", PY + ["tpc.bench.retrieval", "run"] + (["--n", "65536", "--m", "16", "--closeness", "0,0.8", "--k", "1,10", "--rounds", "1", "--seconds", "2"] if smoke else []))]
     if e2e and model:
-        out.append(("e2e", PY + ["tpc.e2e.run", "run", "--model", model, "--verify"] + (["--requests", "16", "--concurrency", "4", "--rounds", "1", "--max-tokens", "64"] if smoke else [])))
+        out.append(("e2e", PY + ["tpc.e2e.run", "run", "--model", model, "--verify", "--cache", cache] + (["--requests", "16", "--concurrency", "4", "--rounds", "1", "--max-tokens", "64"] if smoke else [])))
     return out
 
 

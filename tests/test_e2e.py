@@ -85,3 +85,100 @@ def test_replay_never_falls_through_to_a_serving_run(monkeypatch):
     with pytest.raises(SystemExit) as stop:
         e2e_run.main()
     assert "replay needs" in str(stop.value)
+
+
+def _verify_run(tmp_path, cases, differ, model="m/Tiny", arm="two-pass", weights=True):
+    """A small head, a states file for it, and the files a verify run leaves behind. `cases` is a list of (ours, vllm) makers."""
+    import json
+
+    import torch
+
+    from tpc.arith import Arith, native_dot, rank
+
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(300, 64, generator=g).to(torch.bfloat16)
+    x = torch.randn(4, 64, generator=g).to(torch.bfloat16)
+    ar = Arith.for_dtype(w.dtype)
+    order = [rank(ar.round(native_dot(x[i][None], w, ar)[0]).float(), 2).tolist() for i in range(4)]     # pinned winner and runner-up per row
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    saved = [{"m": 4, "row": i, "x": x, "ours": order[i][pick[0]], "ref": order[i][pick[1]], "ref_logits": (1.0, 1.0)} for i, pick in enumerate(cases)]
+    if saved:
+        torch.save(saved, raw / "mismatches.pt")
+    (raw / "head_stats.json").write_text(json.dumps({"verify_mismatches": differ}))
+    cache = tmp_path / "states.pt"
+    if weights:
+        torch.save({"w": w, "src": f"{model}, test"}, cache)
+    rec = {"run_id": "e2e-two-pass-verify-test", "arm": arm, "model": "m/Tiny", "verify": True, "valid": True, "verify_rows": 1000,
+           "verify_mismatches": differ}
+    return rec, cache, raw, tmp_path / "gates.jsonl"
+
+
+def test_gate_passes_when_every_differing_token_is_the_pinned_scorers(tmp_path, capsys):
+    import json
+
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (0, 1)], differ=2)        # ours is the pinned winner, vLLM took the runner-up
+    g = run.gate(rec, cache, raw, out)
+    assert g["gate"] == "PASS" and g["equal_pinned"] == g["cases_replayed"] == 2 and g["covered"]
+    said = capsys.readouterr().out
+    assert "2 of 1000 compared tokens differ" in said and "GATE PASS" in said        # check A is still reported as a number
+    kinds = [json.loads(x)["kind"] for x in out.read_text().splitlines()]
+    assert kinds == ["e2e_mismatch_replay", "e2e_mismatch_replay", "e2e_verify_gate"]
+
+
+def test_gate_fails_when_a_differing_token_is_not_the_pinned_scorers(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (1, 0)], differ=2)        # second case: ours is the runner-up
+    g = run.gate(rec, cache, raw, out)
+    assert g["gate"] == "FAIL" and g["equal_pinned"] == 1
+    assert "GATE FAIL" in capsys.readouterr().out
+
+
+def test_gate_fails_when_more_tokens_differ_than_cases_were_saved(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (0, 1)], differ=3)        # both saved cases are fine, one was not saved
+    g = run.gate(rec, cache, raw, out)
+    assert g["gate"] == "FAIL" and not g["covered"] and g["equal_pinned"] == 2
+    said = capsys.readouterr().out
+    assert "NOT FULLY COVERED" in said and "GATE PASS" not in said
+
+
+def test_gate_without_head_weights_is_not_a_pass(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1)], differ=1, weights=False)
+    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
+    said = capsys.readouterr().out
+    assert "GATE NOT RUN" in said and "does not exist" in said and "GATE PASS" not in said
+
+
+def test_gate_refuses_the_head_weights_of_another_model(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1)], differ=1, model="m/Other")
+    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
+    assert "GATE PASS" not in capsys.readouterr().out
+
+
+def test_gate_passes_a_run_without_any_differing_token_and_needs_no_weights(tmp_path):
+    rec, cache, raw, out = _verify_run(tmp_path, [], differ=0, weights=False)
+    assert run.gate(rec, cache, raw, out)["gate"] == "PASS"
+
+
+def test_approximate_arms_are_never_gated_on_the_pinned_scorer(tmp_path, capsys):
+    assert "marlin-int4" not in run.PINNED and "two-pass" in run.PINNED
+    rec, cache, raw, out = _verify_run(tmp_path, [], differ=4646, arm="marlin-int4")
+    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
+    assert "GATE PASS" not in capsys.readouterr().out and "GATE FAIL" not in capsys.readouterr().out
+
+
+def test_power_source_is_read_from_the_mains_supply(tmp_path):
+    from tpc.bench.common import Monitor, ac_online
+
+    assert ac_online(tmp_path / "none") is None                      # a machine without the directory: unknown, not "on mains"
+    for name, kind, online in (("AC0", "Mains", "0"), ("BAT0", "Battery", None)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "type").write_text(kind + "\n")
+        if online is not None:
+            (tmp_path / name / "online").write_text(online + "\n")
+    assert ac_online(tmp_path) == 0
+    (tmp_path / "AC0" / "online").write_text("1\n")
+    assert ac_online(tmp_path) == 1
+    mon = Monitor()
+    mon.rows = [{"t": 1.0, "ac_online": 1}, {"t": 2.0, "ac_online": 0}, {"t": 3.0, "ac_online": 1}]
+    assert mon.summary()["ac_online_min"] == 0 and mon.summary()["on_battery_samples"] == 1
+    assert mon.summary(2.5, 4.0)["ac_online_min"] == 1
