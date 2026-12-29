@@ -1,0 +1,35 @@
+# Private research brief: stays local, never committed.
+Certified_Precision_Adaptive_QSA_Implementation.md
+
+# Environments and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Captured tensors, model states and other bulky or private inputs
+cache/
+*.pt
+*.safetensors
+*.npy
+
+# Per-run raw evidence that is too large to commit
+results/raw/**/server.log
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Reference material, not project files
+*.pdf
+
+# Local-only notes and secrets
+*.local.md
+.env
+.modal.toml
+
+# Suite step logs can contain local paths; the JSONL records are the evidence
+results/suite/

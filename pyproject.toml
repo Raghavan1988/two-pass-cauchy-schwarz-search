@@ -1,0 +1,23 @@
+# Project metadata and pytest settings. Exact versions for a full install are in requirements.lock.
+[project]
+name = "two-pass-cauchy-schwarz-search"
+version = "0.1.0"
+description = "Exact top-k selection with a low-bit first pass, a Cauchy-Schwarz bound and a native second pass"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["torch>=2.6", "numpy"]
+
+[project.optional-dependencies]
+gpu = ["triton>=3.2"]                                   # the Triton head kernel
+serve = ["vllm==0.35.0", "httpx", "transformers"]       # end-to-end runs; the plugin is written against this vLLM only
+cloud = ["modal"]
+dev = ["pytest", "nvidia-ml-py"]
+
+[tool.setuptools.packages.find]
+include = ["tpc*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["gpu: needs a CUDA GPU and Triton (skipped otherwise)"]
