@@ -1,0 +1,180 @@
+# Method
+
+How the two-pass search works, why its answer is exact, and what "exact" is allowed to mean here.
+Code references are to `tpc/`. Nothing in this document is claimed as new: see [PRIOR_ART.md](PRIOR_ART.md).
+
+## 1. The problem
+
+Many steps in model inference compute a score for every one of N candidates and then keep only the best k:
+
+| Where | Candidates | Kept | Score |
+|---|---|---|---|
+| Output head, greedy decoding | Vocabulary rows | 1 | `x · w_i` |
+| Speculative decoding, greedy verification | Vocabulary rows, for several positions at once | 1 per position | `x · w_i` |
+| Sparse-attention indexer | Past index keys | 512 to 2,048 | `gain_i · Σ_h w_h · relu(q_h · k_i)` |
+| Embedding search | Stored vectors | k | `q · c_i` |
+
+Only the ids of the winners are used afterwards. The scores of the losers are computed and thrown away.
+The two-pass search avoids most of that work without changing which ids win.
+
+## 2. Two passes
+
+**Preparation, once.** Store a low-bit copy `ŵ_i` of every candidate (4 to 8 bits per value, one scale per group of
+values) and, per candidate and group `g`, the norm of what the copy lost: `r_ig = ‖w_ig − ŵ_ig‖`, rounded up.
+
+**Pass 1, every query.** Compute the cheap score `a_i = x · ŵ_i` for every candidate. By the Cauchy–Schwarz
+inequality, applied group by group,
+
+```
+|x · w_i − a_i|  =  |Σ_g x_g · (w_ig − ŵ_ig)|  ≤  Σ_g ‖x_g‖ · r_ig  =:  ρ_i
+```
+
+so the true score lies in the interval `[a_i − ρ_i, a_i + ρ_i]`. Computing `ρ_i` costs one small extra dot product per
+candidate: the group norms of the query against the stored error norms.
+
+**Pass 2, only where needed.** Compute the native score for the candidates the intervals cannot decide, and rank them.
+
+## 3. Two ways to decide
+
+`tpc/select.py` has both. `lo_i` and `hi_i` are the ends of candidate i's interval.
+
+### Seeded
+
+1. Take the k candidates with the highest cheap scores (the seeds) and score them natively.
+2. Let `F` be the k-th largest of those native scores.
+3. Rule out every candidate with `hi_i < F`. Score the rest natively and rank them.
+
+*Why it is exact.* A ruled-out candidate j has native score `s_j ≤ hi_j < F`. At least k seeds have native scores of at
+least `F`, so at least k candidates score strictly higher than j. Candidate j cannot be in the top k under any tie rule.
+Every other candidate is ranked by its native score, as in a full scan.
+
+Extra seeds (for example a draft token in speculative decoding) can only raise `F`. A wrong seed lowers the amount of
+pruning, never the correctness.
+
+### Interval
+
+Let `τ_L` be the k-th largest lower end and `τ_U` the (k+1)-th largest upper end.
+
+| Condition | Verdict | Native score needed |
+|---|---|---|
+| `hi_i < τ_L` | Out | No |
+| `lo_i > τ_U` | In | No |
+| Otherwise | Undecided | Yes, then classify again |
+
+*Why it is exact.* If `hi_j < τ_L`, the k candidates whose lower ends are at least `τ_L` all score strictly above j, so
+j is out. If `lo_j > τ_U`, at most k candidates have an upper end above `τ_U`, and j is one of them, so at most k − 1
+other candidates can reach or tie j's score: j is in. This rule goes back to threshold algorithms for top-k
+queries in databases (Fagin, Lotem and Naor, 2001).
+
+The interval rule can accept winners without ever computing their native score, which the seeded rule cannot.
+The seeded rule usually gets a higher floor from few native scores. Which one needs less work depends on the data;
+`tpc/bench/indexer.py` and `tpc/bench/retrieval.py` report both.
+
+### Ties
+
+Both rules use strict comparisons. A bound never settles a tie: tied candidates are scored natively and the lower id
+wins, the same rule the full scan uses (`tpc/arith.py: rank`).
+
+## 4. What "exact" means here
+
+"Exact" always means: **the same ids as one pinned native scorer with one pinned tie rule.** It is worth keeping five
+different claims apart.
+
+| Claim | Meaning | Made here? |
+|---|---|---|
+| Exact selected set | Same ids as the pinned native scorer and tie rule | Yes, tested |
+| Exact selected scores | Native scores of the selected ids are also returned | Optional (`ordered=True`) |
+| Bitwise model equivalence | Every later number in the model is identical | No. That also needs the same order, accumulation and sampling downstream |
+| Quality preserved | Task scores or recall stay close | Not the claim. This method does not approximate |
+| Recovers lost precision | Better than the model's own FP8 or BF16 values | No. The native values are the reference, whatever precision they have |
+
+Two scorers of the same formula that add in a different order can round a near-tie differently. So the native
+scorer has to be pinned, down to its arithmetic.
+
+| Path | Native scorer |
+|---|---|
+| `tpc/linear.py`, `tpc/indexer/` | Products are exact in a wider type (FP32 for BF16 and FP16 inputs, FP64 for FP32 inputs), summed in a fixed pairwise tree, rounded once. A score has the same bits in a full scan, in a re-score of five candidates, on CPU and on GPU (`tpc/arith.py`, tested in `tests/test_gpu.py`). |
+| `tpc/head/kernel.py` | The kernel's own full scan, `head(x, prune=False)`: the same arithmetic as its second pass, applied to every block. |
+
+The Triton head and PyTorch's `F.linear(...).argmax()` are two scorers of the same formula. They agreed on every
+state measured so far (see the README), but agreement between them is counted, not guaranteed. The indexer's
+native scorer here is an FP64 oracle, not the arithmetic of any serving backend: matching a backend bit for bit means
+pinning that backend's data type, order and tie rule first.
+
+## 5. Numeric care
+
+A bound that holds in real arithmetic can fail by one rounding step in floating point. The intervals in `tpc/bounds.py`
+are built so that they hold for the numbers the machine actually computed.
+
+| Term | Covers |
+|---|---|
+| `Σ_g ‖x_g‖ · r_ig` | What the low-bit copy lost. Norms are computed in FP64 and rounded up. |
+| `(⌈log2 K⌉ + 1) · u · ‖x‖ · ‖w_i‖` | Rounding inside the native tree sum (`u` is the unit round-off of the accumulator). |
+| `1.01 · K · 2⁻²⁴ · ‖x‖ · ‖ŵ_i‖` | Rounding inside the first pass: an FP32 dot product of K terms in any order. |
+| `K · 2⁻¹⁴⁸` | Products that underflow. |
+| Widen by `1 + 2⁻³⁰`, then move both ends outwards one FP64 step | Rounding in forming the bound itself. |
+
+Further rules:
+
+- **Rounding to the output type is monotone**, so an interval that encloses the score before rounding still encloses
+  it after both are rounded.
+- **TF32 is refused** for the first pass in the PyTorch path. It drops mantissa bits that the terms above do not cover.
+- **Rows that cannot be certified fall back** to a full native scan: non-finite queries, or values near overflow.
+  Fallbacks are counted and reported, never hidden.
+- **Weights that cannot be certified are refused when the index is built**: NaN, infinity, or values too large for
+  an FP16 scale.
+
+The Triton head has its own, separately derived allowances (`ROUND`, `SLACK`, `BOUND_UP` in `tpc/head/kernel.py`). They
+must not be loosened to improve pruning. `tpc/bench/head_adversarial.py` attacks them: quantization-error vectors as
+queries, near-ties, scaled inputs from 2⁻¹⁰⁰ to 2¹⁰⁰, non-finite rows, and seven deliberately broken variants of
+the bound that the suite must catch.
+
+## 6. Indexer scores
+
+For an indexer, `score = gain · Σ_h w_h · relu(x_h)` with `x_h = q_h · k`. All heads read the same key, so they share one
+error vector `e = k − k̂`. With the first-pass dots `a_h` and per-head radii `ρ_h`, three bounds follow
+(`tpc/indexer/certificates.py`). All are safe. They differ in width and cost.
+
+| Bound | Idea | Works for |
+|---|---|---|
+| `independent` | Each head at its own worst case: `relu(a_h + ρ_h)` and `relu(a_h − ρ_h)`. Negative weights use the two ends the other way round. | Any number of heads, any signs |
+| `joint_subsets` | For non-negative weights, `Σ_h w_h relu(x_h) = max over subsets S of Σ_{h∈S} w_h x_h`. The error of a subset is `(Σ_{h∈S} w_h q_h) · e`, bounded by the norm of the summed query. Upper end `max_S (a_S + ρ_S)`, lower end `max_S (a_S − ρ_S)`. | Up to 8 heads, non-negative weights |
+| `joint_active` | A head with `a_h ≥ ρ_h` is surely active, so its relu is the identity. All such heads are bounded together through the norm of their summed query, where opposite signs cancel. A head with `a_h ≤ −ρ_h` is surely off. The rest are bounded one by one. | Many heads, signed weights |
+
+Because `‖Σ w_h q_h‖ ≤ Σ ‖w_h q_h‖`, the joint bounds are never wider than the independent one. A test checks this.
+
+Two facts about the published indexers shaped this, both read from source on 2026-12-28:
+
+- **DeepSeek's head weights can be negative.** They come from a plain linear layer. A bound that assumes non-negative
+  weights is unsound there, which is why `joint_active` exists.
+- **Qwen's indexer sums `relu(q_h · k)` over heads without weights**, accumulated in FP32, and its keys are BF16 by
+  default with FP8 as an option (the Triton kernel in vLLM 0.35.0, `models/qwen4_exp/nvidia/ops/qsa_indexer.py`).
+  The preset in `tpc/indexer/reference.py` has that form. The head count comes from the model's configuration and
+  was not checked. The native scorer here still sums in its own fixed order, not in that kernel's order.
+
+## 7. Why it sometimes prunes little
+
+Cauchy–Schwarz is a worst-case bound: it assumes the error vector points exactly along the query. For random
+directions in d dimensions the real error is about `√d` times smaller than the bound, roughly 11 times for d = 128.
+Pruning works when the gap between the k-th and (k+1)-th score is large compared with the bound's width.
+
+| Situation | Gap against width | What to expect |
+|---|---|---|
+| Output head, greedy | The winning token is usually far ahead | Almost everything ruled out |
+| Embedding search with clear neighbours | Large for small k | Almost everything ruled out |
+| Indexer, top-512 of tens of thousands | The boundary sits in the dense middle of the scores | Depends heavily on bits and data |
+| Random data, no structure | No gap | Little is ruled out; can be slower than a plain scan |
+
+## 8. When two passes pay
+
+A rough model of memory traffic per query:
+
+```
+bytes read  =  first-pass bytes per candidate  +  (share needing a native score) × native bytes per candidate
+```
+
+A BF16 output head stores 2 bytes per value and an INT4 copy half a byte, so the first pass reads about a quarter.
+That is where the head's speed-up comes from. If the native values are already FP8 (1 byte per value), an INT4 first
+pass can save at most half, and an INT8 first pass saves nothing. Fewer bytes read is also not the same as less
+time: a kernel has to turn it into latency, which is why the README separates measured kernel time from modelled
+traffic.

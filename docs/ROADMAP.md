@@ -1,0 +1,66 @@
+# Roadmap
+
+Ordered by what would change a decision soonest. Tick a box only when its result is in `results/` and noted in
+`worklog.md`. The README's status table says what is already measured.
+
+## 1. Output head
+
+- [x] Port the Triton head, its correctness gate and its adversarial suite. Gate passes on Qwen3-4B states.
+- [x] Latency against the BF16 head and vLLM's Marlin FP8 and INT4 heads, per call and at the tail.
+- [x] vLLM 0.35.0 plugin, with TTFT, TPOT and in-server step timing.
+- [ ] A second and third model family (the head width and vocabulary change the balance): Qwen3-8B, a Llama, a Gemma.
+- [ ] Data-centre GPUs (L4, L40S, H100) through `cloud/modal_app.py --tier full`. Memory bandwidth differs a lot from
+      a laptop GPU, and so may the gain.
+- [ ] Top-k and top-p sampling: the same first pass can certify a top-k set (`tpc/linear.py` already does, in
+      PyTorch). A kernel needs the k-th score as the floor, not the best.
+- [ ] Tail latency: the slowest calls re-score thousands of blocks. Bound the worst case or dispatch to the plain
+      head when the first pass sees no clear leader.
+
+## 2. Sparse-attention indexer
+
+- [x] Native scorer, three bounds, four configurations, exactness tests. Synthetic pruning study.
+- [ ] **Capture real queries and keys** from a model with a learned indexer and run
+      `python -m tpc.bench.indexer run --capture <file>`. This is the decision point. Everything below waits for it.
+      The capture format is in the docstring of `tpc/bench/indexer.py`.
+- [x] Check the assumed score formula for Qwen's indexer against its scoring kernel: a plain sum of `relu(q_h · k)`
+      over heads in FP32, BF16 keys by default (vLLM 0.35.0).
+- [ ] Pin one serving backend's arithmetic and tie rule as the native scorer, and read the head count from a real
+      model configuration.
+- [ ] If at least about 80% of visible keys avoid a native score on real rows (report p50 and p95): write an indexer
+      kernel. If not: stop, and write up the negative result.
+- [ ] With FP8 native keys an INT4 first pass can save at most half the bytes. Decide whether that ceiling is worth a
+      kernel before writing one.
+- [ ] Masks that serving really applies: the open block, forced local keys, per-request prefixes in a batch.
+
+## 3. Speculative verification
+
+- [x] Verification step timing with the existing head on consecutive positions. Seed study.
+- [x] Finding: a draft token as seed adds nothing over the first pass's own leader, and a wrong draft as the only
+      seed can force a full scan. Keep the leader search.
+- [ ] Make the vLLM plugin eligible for steps with draft tokens (it falls back today), then measure accepted tokens
+      per second end to end.
+- [ ] Sampling-based verification needs probabilities, not an argmax. Out of scope until top-k sampling works.
+
+## 4. Retrieval
+
+- [x] Exact top-k in PyTorch for FP32 and BF16 corpora. Top-1 latency with the head kernel on a synthetic corpus.
+- [ ] A public embedding set with real queries (`--corpus`, `--queries`).
+- [ ] A top-k kernel, and corpora above 262,144 rows (the head kernel's seed stage caps the row count).
+- [ ] Dispatch: on data without clear neighbours and at larger batches the two-pass kernel was slower than a plain
+      matmul. Detect that from the first pass and fall back.
+
+## 5. Across applications
+
+- [ ] One kernel family instead of a head kernel reused for retrieval: screen, seed, re-score and pick are the same
+      four stages everywhere.
+- [ ] Tighter bounds than plain Cauchy–Schwarz per group: smaller bound groups, rotations before quantization,
+      residual codes for a third pass. Each must come with a proof note in `docs/METHOD.md` and adversarial tests.
+- [ ] Energy per token next to latency, on a machine where the GPU's power reading can be trusted.
+- [ ] First use of `cloud/runpod_bootstrap.sh` on a rented RTX 4090, to compare a desktop card with the laptop one.
+
+## Stopping rules
+
+- A path whose correctness gate fails gets no benchmark and no README number until it passes.
+- A path that is not faster than the optimized native path, with all overhead counted, is reported as a negative
+  result and not tuned further without a new idea.
+- No claim of novelty without a fresh literature and code search (`docs/PRIOR_ART.md`).

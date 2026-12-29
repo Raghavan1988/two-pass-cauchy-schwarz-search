@@ -1,0 +1,305 @@
+# Two-pass Cauchy–Schwarz search
+
+Many steps in language-model inference score every candidate and keep only the best few: the output head keeps one
+token of 150,000, a sparse-attention indexer keeps a few hundred keys of many thousands. This repository computes
+those "best few" **exactly, with less work**:
+
+1. **Pass 1** scores every candidate with a small low-bit copy (4 to 8 bits per value).
+2. A **certified error bound** (the Cauchy–Schwarz inequality, with floating-point rounding accounted for) shows
+   which candidates cannot be among the best.
+3. **Pass 2** scores only the remaining candidates at native precision.
+
+The selected ids are the same as a full native scan would give. Model weights are never changed.
+
+The method itself is not new ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)). What this repository adds is one tested code
+base that applies it to four places, says precisely what is guaranteed, and measures where it helps and where it
+does not.
+
+## Results at a glance
+
+Measured on 2026-12-28 on one NVIDIA GeForce RTX 4090 Laptop GPU (16 GB). "Real" means hidden states captured from
+Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
+
+| Application | Data | Same answer as the native scan | Result |
+|---|---|---|---|
+| Output head, kernel alone | Real | 0 errors on 14,386 states | 436–534 µs against 1,421–1,485 µs for the BF16 head: **2.8–3.4× faster** |
+| Output head inside vLLM 0.35.0 | Real requests | 0 different tokens in 1,796 verified steps | Time per output token **−5.6%**, tokens per second +6.0%. Time to first token: no measured change |
+| Speculative verification step | Real | 0 wrong targets of 256 | 451–471 µs against 1,407–1,441 µs: **about 3.1× faster** |
+| Embedding search, top-1 | Synthetic | Exact in every setting | 4.1–4.5× faster when neighbours stand out. **0.73× (slower)** on structureless data at batch 16 |
+| Sparse-attention indexer | Synthetic | Exact in all 340 combinations tried | No kernel yet, so no latency. Modelled bytes read with an INT4 first pass: 0.31–0.52× with BF16 keys, 0.58–0.83× with FP8 keys and 4 heads, **above 1× (a loss)** with 64 signed heads |
+
+In short: the answer was exact everywhere it was tested. It is clearly faster where the winner stands apart from
+the rest, and marginal or slower where scores crowd together or the native values are already small.
+
+## What "exact" means
+
+The selected ids equal those of **one named native scorer with one named tie rule** (higher score first, then
+lower id). That is the whole claim.
+
+- It is not a claim that every later number in the model is bit-identical.
+- It is not an approximation with good recall: no candidate is ever dropped on a guess. A row that cannot be
+  certified falls back to the full native scan, and fallbacks are counted.
+- Two scorers of the same formula that add in a different order can round a near-tie differently. The repository
+  therefore pins the native arithmetic and counts disagreements with other scorers instead of assuming none.
+
+[docs/METHOD.md](docs/METHOD.md) has the bound, the two selection rules with their proofs, and the rounding terms.
+
+## Output head
+
+The Triton kernel in `tpc/head/kernel.py` reads an INT4 copy of the head (0.205 GB instead of 0.778 GB), finds the
+leading token, and re-scores in BF16 only the blocks of 16 tokens that the bound cannot rule out: on average 11 of
+9,496 blocks per row (p99: 159, largest: 4,114).
+
+**Correctness** (run `headcheck-20261228-203950-b1c599`, `headadv-20261228-205029-92a38d`):
+
+- 0 pruning errors and 0 invalid ids on all 14,386 real states, at batch sizes 1 to 16.
+- The adversarial suite passed on 186,361 rows: quantization-error vectors as queries, near-ties, inputs scaled from
+  2⁻¹⁰⁰ to 2¹⁰⁰, non-finite rows. All 7 deliberately weakened variants of the bound were caught.
+
+**Latency of the head alone**, mean microseconds per call over 50 different batches of real states
+(run `headbench-20261228-203958-9f3284`, clock not pinned):
+
+| Batch | BF16 head | Two-pass | Speed-up | Marlin FP8 | Marlin INT4 |
+|---|---|---|---|---|---|
+| 1 | 1,467 | 436 | 3.37× | 717 | 387 |
+| 4 | 1,421 | 453 | 3.14× | 731 | 399 |
+| 8 | 1,443 | 485 | 2.98× | 747 | 413 |
+| 16 | 1,485 | 534 | 2.78× | 782 | 471 |
+
+| Batch 16, 800 tokens | BF16 head | Two-pass | Marlin FP8 | Marlin INT4 |
+|---|---|---|---|---|
+| Same token as the BF16 head | 800 | 800 | 796 | 783 |
+
+Marlin FP8 and INT4 are vLLM's quantized matmul kernels used as approximate heads. INT4 is slightly faster than
+two-pass, and wrong on 17 of 800 tokens.
+
+Two caveats:
+
+- **Clock.** This GPU runs at its 115 W power cap, so each implementation settles at its own clock. With the clock
+  pinned at 660 MHz for all of them (run `headbench-20261228-210019-e4d831`) two-pass takes 716–799 µs against
+  1,964–2,057 µs: 2.5–2.8×. Those figures match the earlier project this kernel came from.
+- **Tail.** Two-pass has a wider tail than the plain head. At batch 16 its p50, p95 and p99 per call are 498, 596
+  and 638 µs; the BF16 head stays within 1,486–1,503 µs.
+
+**Inside vLLM** (`tpc/head/plugin/`, run series `e2e-20261228-210622-0b84a9`): Qwen3-4B, 64 requests from the fixed
+trace, 8 in flight, up to 256 output tokens, two server runs per arm in alternating order.
+
+| | Stock head | Two-pass head | Change |
+|---|---|---|---|
+| Time per output token, p50 | 17.16 ms | 16.20 ms | −5.6% |
+| Time per output token, p95 | 17.31 ms | 16.36 ms | −5.5% |
+| Decode step, timed on the GPU inside the server | 16.90 ms | 15.94 ms | −5.7% |
+| Output tokens per second | 432 | 458 | +6.0% |
+| Time to first token, p50 | 59–67 ms | 55–65 ms | Ranges overlap: no measured change |
+
+- The head is about 1.4 ms of a 17 ms decode step, so removing 1 ms of it moves the whole step by about 6%.
+- In a separate verify run, vLLM's own head ran next to the kernel on all 1,796 steps: 0 tokens differed. In the
+  timed runs 3,592 steps used the kernel and 8 fell back (4 per server, during start-up).
+- The plugin handles plain greedy batches only. Sampling, logprobs, penalties, grammars and draft tokens fall back to
+  vLLM's own path.
+
+## Speculative verification
+
+Greedy verification asks the target model's head for n + 1 argmaxes at consecutive positions: exactly the head at
+batch n + 1. On real states (run `spec-20261228-205404-89d68c`):
+
+| Draft tokens | BF16 head | Two-pass | Speed-up |
+|---|---|---|---|
+| 1 | 1,407 µs | 451 µs | 3.12× |
+| 3 | 1,420 µs | 452 µs | 3.14× |
+| 5 | 1,430 µs | 471 µs | 3.04× |
+| 7 | 1,441 µs | 466 µs | 3.09× |
+
+Using the draft token to set the pruning floor was tested and **does not help**. Vocabulary rows that still need a
+native score, of 151,936 (PyTorch reference, 256 states, all targets exact):
+
+| Where the floor comes from | Mean | p95 |
+|---|---|---|
+| The first pass's own leader | 7.8 | 27 |
+| A right draft token alone | 7.7 | 27 |
+| A wrong draft alone: the runner-up | 667 | 3,068 |
+| A wrong draft alone: a random token | 151,851 | 151,936 |
+
+The first pass already finds the right leader, and a wrong draft as the only seed can force a full scan. The vLLM
+plugin does not yet accept steps with draft tokens, so there is no end-to-end number for this path.
+
+## Sparse-attention indexer
+
+An indexer scores every past key as `gain · Σ_h w_h · relu(q_h · k)` and attention reads only the top-k keys.
+`tpc/indexer/` has a native scorer, three certified bounds (including one that stays sound for negative head weights)
+and four search configurations. All 340 combinations of data, context length, bit width and configuration selected
+exactly the native set, with no fallbacks (`results/indexer_bench.jsonl`).
+
+Whether it saves work is a different question. There is **no indexer kernel**, so the numbers below are the share
+of keys that still need a native score and a model of bytes read, not latency. The tensors are **synthetic**.
+
+| Shape | Native keys | First pass | Keys needing a native score | Bytes read against a native scan |
+|---|---|---|---|---|
+| 4 heads, top-512 of 32,768 to 524,288 | BF16 | INT4 | 2.4–21% | 0.31–0.52× |
+| 4 heads, top-512 of 32,768 to 524,288 | FP8 | INT4 | 2.3–22% | 0.58–0.83× |
+| 64 signed heads, top-2,048 of 32,768 to 131,072 | FP8 | INT4 | 78–100% | 1.39–1.61× (a loss) |
+| 64 signed heads, top-2,048 of 32,768 to 131,072 | FP8 | INT6 | 4.8–19% | 0.91–1.05× |
+
+(Best configuration per setting; the range is over context lengths, group sizes and three levels of structure in the data.)
+
+What decides the outcome:
+
+- **The native key format sets the ceiling.** With its scales and error norms, an INT4 first pass reads
+  0.27–0.31× of BF16 keys but 0.54–0.61× of FP8 keys, before any re-scoring.
+- **The cut-off sits in the crowd.** The 512th and 513th scores are nearly equal, so the bound must be very narrow.
+- **More heads, wider bound.** Each head adds its own worst case, and negative head weights stop errors cancelling.
+- **Longer contexts help.** At 4 heads the share of keys needing a native score fell from 22% to 4.1% as the context
+  grew from 32,768 to 524,288 keys.
+- **Fewer than 4 bits is not a general win.** At 524,288 keys a 2-bit first pass left 72–100% of the keys needing a
+  native score. A 3-bit one was level with or slightly ahead of 4 bits on structured data (0.52–0.58× against
+  0.58–0.64× with FP8 keys) and far behind on unstructured data (0.97–1.01× against 0.61–0.65×).
+
+What the two published indexers look like, read from source on 2026-12-28:
+
+| | Qwen's indexer (vLLM 0.35.0) | DeepSeek's indexer (V3.2-Exp reference code) |
+|---|---|---|
+| Score | `Σ_h relu(q_h · k)`, accumulated in FP32, no head weights | `gain · Σ_h w_h · relu(q_h · k)`; weights from a linear layer, so they **can be negative** |
+| Keys | One per block of tokens; **BF16 by default**, FP8 optional | One per token; FP8 with one power-of-two scale per key |
+| Heads, selection | From the model's configuration | 64 heads of 128 dimensions, top 2,048 |
+
+So Qwen's indexer in its default BF16 form is the promising case, and the DeepSeek-like shape is not. Real keys may
+also be more clustered than these tensors. **Queries and keys captured from a real model on long inputs decide
+this**, and that is the next step ([docs/ROADMAP.md](docs/ROADMAP.md)). The request trace in this repository cannot
+do it: its prompts are a few hundred tokens, and the models measured here have no indexer.
+
+## Embedding search
+
+The same search over stored embeddings (`tpc/retrieval.py`), on a **synthetic** corpus of 262,144 × 384 unit vectors
+with planted neighbours (run `retrieval-20261228-205643-273860`). All 36 top-k settings returned exactly the ids of
+the full scan.
+
+| Top-1 with the head kernel, BF16 corpus | Batch | BF16 matmul | Two-pass | Speed-up |
+|---|---|---|---|---|
+| Neighbours at cosine 0.5 | 1 | 427 µs | 96 µs | 4.46× |
+| Neighbours at cosine 0.5 | 16 | 461 µs | 113 µs | 4.07× |
+| No structure at all | 1 | 427 µs | 213 µs | 2.01× |
+| No structure at all | 16 | 461 µs | 630 µs | 0.73× |
+
+For top-k in PyTorch (work, not time): with the leaders scored first, an INT4 first pass left 0.002–12% of the
+corpus needing a native score for k from 1 to 100, and INT8 under 0.1%.
+
+## Run it
+
+Needs Linux, Python 3.12, [uv](https://docs.astral.sh/uv/) and one NVIDIA GPU with a driver of the 580 series or
+newer (the pinned torch is a CUDA 13 build).
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.lock
+source .venv/bin/activate
+python -m pytest -q                                   # the GPU tests skip without CUDA
+```
+
+**Everything, short form** (a few minutes; downloads Qwen3-0.6B once):
+
+```bash
+python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B --e2e
+```
+
+**The numbers above** (Qwen3-4B, about 30 minutes on the laptop GPU):
+
+```bash
+python -m tpc.bench.states --model Qwen/Qwen3-4B --out cache/states_qwen3-4b.pt
+python -m tpc.bench.head_check --cache cache/states_qwen3-4b.pt        # read the GATE line before any timing
+python -m tpc.bench.head_adversarial --cache cache/states_qwen3-4b.pt --out results/head_adversarial.jsonl
+python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt          # add --clock 660 for an equal-clock run
+python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt
+python -m tpc.bench.indexer run
+python -m tpc.bench.retrieval run
+python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify
+```
+
+Each benchmark appends to `results/*.jsonl` and has a `report` sub-command that re-prints a recorded run without a
+GPU, for example `python -m tpc.bench.head report`.
+
+**In your own code:**
+
+```python
+import torch
+from tpc.linear import LinearIndex
+
+index = LinearIndex(weights)                   # [N, K] in BF16, FP16 or FP32; builds the INT4 copy and error norms
+found = index.search(queries, k=10)            # found.ids [M, 10]: the same ids as index.reference(queries, 10)
+print(found.n_exact.float().mean())            # how many candidates still needed a native score
+```
+
+### On Modal
+
+```bash
+modal run cloud/modal_app.py                   # short suite on an L4 with Qwen3-0.6B
+modal run cloud/modal_app.py --e2e             # the same, plus vLLM with and without the two-pass head
+```
+
+**Smoke test, 2026-12-28: all 11 steps and every gate passed** on an NVIDIA L4 (driver 620.70.10), with
+Qwen3-0.6B and the vLLM step (`suite-20261229-052213-44ab28`, files in `results/cloud/modal-l4-20261228-213218/`).
+The steps took 600 s, which is about $0.15 of L4 time at the list price below (an estimate, not read from a bill).
+
+| Check on the L4 | Result | Run |
+|---|---|---|
+| Tests | 253 passed, 3 skipped | `suite-20261229-052213-44ab28` |
+| Head gate, 2,011 captured states | PASS, 0 prune errors | `headcheck-20261229-052419-291925` |
+| Head adversarial suite | PASS, 172,611 rows, 0 prune errors, no broken variant survived | `headadv-20261229-052518-30d2bd` |
+| Head latency, 151,936 × 1,024, batch 1 and 8 | 370.7 and 402.9 µs against 1,282.2 and 1,308.4 µs for BF16 (3.46× and 3.25×) | `headbench-20261229-052522-12e949` |
+| Speculative verification, 3 drafts | 389.7 µs against 1,279.0 µs (3.28×) | `spec-20261229-052615-8e1ece` |
+| Retrieval top-1, synthetic, 65,536 rows | 2.48× to 4.95× with a clear best match; 1.21× at batch 1 and **0.65× (slower) at batch 16** without one | `retrieval-20261229-052637-e5edc9` |
+| vLLM, 16 requests, one run per arm | TPOT p50 5.249 ms against 6.141 ms (−14.5%); 0 of 196 tokens differ from vLLM's own head | `e2e-20261229-052710-406962` |
+
+This is a smoke test: one 2-second round per setting and one server run per arm. It shows that the code builds, runs
+and passes its gates on a second GPU and driver. The speed figures are indications, not a benchmark. Its records
+carry the git id `7a1c2c5-dirty` because the run was started before the code was committed.
+
+The app uploads only `tpc/`, `tests/`, `traces/` and `pyproject.toml`, keeps a Hugging Face download cache in a
+Modal Volume, and writes the result files back to `results/cloud/`. A full run on a larger GPU costs real money:
+
+```bash
+modal run cloud/modal_app.py --tier full --model Qwen/Qwen3-4B --gpu L40S --e2e --minutes 120
+```
+
+### On a rented RTX 4090
+
+Modal offers data-centre GPUs only. For a consumer RTX 4090 in the cloud, `cloud/runpod_bootstrap.sh` sets up a
+RunPod pod (or any Ubuntu machine with one NVIDIA GPU) and runs the same suite. **It has not been run yet**: treat
+its first use as a test of the script.
+
+List prices seen on third-party trackers in December 2026, per GPU hour; check current prices before a run:
+
+| GPU | Modal | RunPod |
+|---|---|---|
+| RTX 4090 | Not offered | about $0.34 (community) to $0.89 (secure) |
+| L4 | about $0.74 | — |
+| L40S | about $1.99 | about $0.79 to $1.09 |
+| H100 | about $4.29 | about $2 to $4.40 |
+
+Modal bills per second with nothing to set up or tear down, which suits short runs. A RunPod pod is cheaper per
+hour and is billed for as long as it exists.
+
+## Limits
+
+- **One GPU, one model family so far.** All real-data numbers are Qwen3-4B on a laptop RTX 4090. Other heads, other
+  GPUs and data-centre memory bandwidth may change the balance.
+- **The head kernel is top-1, BF16, greedy.** The PyTorch reference handles top-k and FP32; no kernel does yet.
+- **The indexer and retrieval evidence is synthetic.** Neither says anything about a real model or a real corpus.
+- **The indexer has no kernel and no serving integration.** Its native scorer is an FP64 reference, not the
+  arithmetic of a serving backend.
+- **The vLLM plugin is tied to vLLM 0.35.0** and refuses any other version.
+- **Tail latency** of the two-pass head is wider than the plain head's.
+- **Not new.** See [docs/PRIOR_ART.md](docs/PRIOR_ART.md) before citing or building on this.
+
+## Where things are
+
+| Path | Contents |
+|---|---|
+| `tpc/` | The library: arithmetic, quantization, bounds, selection, the four applications, the Triton head, the vLLM plugin |
+| `tpc/bench/`, `tpc/e2e/` | Correctness gates, benchmarks, the end-to-end vLLM run |
+| `cloud/` | Modal app and RunPod bootstrap script |
+| `tests/` | More than 250 tests: enclosure of every bound, equality with the full scan, ties, masks, non-finite inputs, broken-bound variants |
+| `results/` | Append-only records behind every number here ([results/README.md](results/README.md)) |
+| `docs/` | [METHOD.md](docs/METHOD.md), [PRIOR_ART.md](docs/PRIOR_ART.md), [ROADMAP.md](docs/ROADMAP.md) |
+| `AGENTS.md`, `CLAUDE.md` | Working rules for coding agents |
+
+Licensed under Apache-2.0. The request trace in `traces/` is sampled from GSM8K (MIT licence).
