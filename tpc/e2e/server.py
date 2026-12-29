@@ -35,12 +35,13 @@ def command(model: str, port: int, max_model_len: int = 4096, gpu_memory: float 
             "--port", str(port), "--served-model-name", "model", *extra]
 
 
-def environment(head: bool, stats: Path | None = None, verify: bool = False, steps: Path | None = None) -> dict[str, str]:
+def environment(head: bool | str | None, stats: Path | None = None, verify: bool = False, steps: Path | None = None) -> dict[str, str]:
+    """`head`: False or None for the stock server, True for the two-pass head, or a TPC_HEAD mode name (see the plugin)."""
     env = {k: v for k, v in os.environ.items() if k not in OURS}
     env["PYTHONPATH"] = os.pathsep.join([str(PLUGIN), str(TIMER)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     if head:
-        env["TPC_HEAD"] = "1"
+        env["TPC_HEAD"] = "1" if head is True else str(head)
         if stats:
             env["TPC_HEAD_STATS"] = str(stats)
         if verify:
@@ -97,7 +98,7 @@ def stop(proc: subprocess.Popen, grace_s: float = 30.0, kill_wait_s: float = 15.
 
 
 @contextlib.contextmanager
-def serving(model: str, port: int, log: Path, head: bool, stats: Path | None = None, verify: bool = False, steps: Path | None = None,
+def serving(model: str, port: int, log: Path, head: bool | str | None, stats: Path | None = None, verify: bool = False, steps: Path | None = None,
             extra: tuple[str, ...] = (), max_model_len: int = 4096, gpu_memory: float = 0.85):
     """Yields (base_url, seconds to healthy). Refuses to start if something already answers on the port."""
     url = f"http://127.0.0.1:{port}"

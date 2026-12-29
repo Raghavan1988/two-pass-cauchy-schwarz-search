@@ -30,7 +30,7 @@ def payload(item: dict, max_tokens: int | None) -> dict:
 
 
 def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> dict:
-    rec = {"id": item["id"], "error": None, "completion_tokens": None, "prompt_tokens": None}
+    rec = {"id": item["id"], "error": None, "completion_tokens": None, "prompt_tokens": None, "finish_reason": None}
     text, first, last = [], None, None
     sent = time.perf_counter()
     rec["sent_s"] = sent - t_zero
@@ -45,6 +45,7 @@ def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> 
                 if chunk.get("usage"):
                     rec["completion_tokens"], rec["prompt_tokens"] = chunk["usage"]["completion_tokens"], chunk["usage"]["prompt_tokens"]
                 for c in chunk.get("choices") or []:
+                    rec["finish_reason"] = c.get("finish_reason") or rec["finish_reason"]
                     piece = (c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("reasoning_content")
                     if piece:
                         first, last = first or now, now
@@ -56,7 +57,8 @@ def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> 
     rec["e2e_ms"] = (done - sent) * 1e3
     rec["ttft_ms"] = (first - sent) * 1e3 if first else None
     rec["tpot_ms"] = (last - first) * 1e3 / (n - 1) if first and n and n > 1 else None
-    rec["text_sha256"] = hashlib.sha256("".join(text).encode()).hexdigest()
+    rec["text"] = "".join(text)
+    rec["text_sha256"] = hashlib.sha256(rec["text"].encode()).hexdigest()
     return rec
 
 
@@ -78,6 +80,19 @@ def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "close
         with ThreadPoolExecutor(concurrency if mode == "closed" else len(items)) as pool:
             out = list(pool.map(go, items))
     return out, time.perf_counter() - t_zero
+
+
+def close_out(url: str) -> None:
+    """
+    One 1-token request that is NOT greedy. The head plugin leaves such a step to vLLM and writes its counters when it sees
+    one, so after this call the counters on disk cover everything served so far. Sent outside every timed window.
+    """
+    import httpx
+
+    body = {"model": "model", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1, "temperature": 1.0, "seed": 0,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    with httpx.Client(timeout=120.0) as client:
+        client.post(url + "/v1/chat/completions", json=body).raise_for_status()
 
 
 def warm_up(url: str, items: list[dict], n: int = 4) -> None:
