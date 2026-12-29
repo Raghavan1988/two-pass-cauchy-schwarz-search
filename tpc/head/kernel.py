@@ -78,6 +78,11 @@ class Head:
 def pack(w, block_n: int = 64) -> Head:
     import torch
 
+    if w.dim() != 2 or w.dtype != torch.bfloat16 or not w.is_contiguous():
+        # The screen packs logical values, but the seed and re-score kernels read rows by flat offsets from w's first element:
+        # a transposed or strided view would be scored with the wrong rows. The weights are not copied here on purpose.
+        raise ValueError(f"head weights must be a contiguous (row-major) BF16 matrix [N, K]; got {tuple(w.shape)} {w.dtype}, "
+                         f"contiguous {w.is_contiguous()}. Pass w.contiguous()")
     n, k = w.shape
     g = k // GROUP
     if k % GROUP or g >= 32:

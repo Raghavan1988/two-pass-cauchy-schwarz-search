@@ -134,3 +134,12 @@ def test_the_seed_floor_allows_for_another_summation_order(k):
     for seed, rescore in ((in_order, in_steps), (in_steps, in_order)):
         assert (bf(seed - delta) <= bf(rescore)).all()
     assert (bf(in_order) > bf(in_steps)).any() or (bf(in_steps) > bf(in_order)).any()      # the hazard is real: without delta it fails
+
+
+def test_weights_that_are_not_a_contiguous_bf16_matrix_are_refused():
+    """The seed and re-score kernels read rows by flat offsets: a transposed or strided view would be scored with the wrong rows."""
+    w = torch.randn(GROUP * 2, SUB * 8, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    for bad in (w.T, torch.randn(SUB * 8, GROUP * 4).to(torch.bfloat16)[:, ::2], w.T.contiguous().float()):
+        with pytest.raises(ValueError, match="contiguous"):
+            pack(bad)
+    assert pack(w.T.contiguous()) is not None
