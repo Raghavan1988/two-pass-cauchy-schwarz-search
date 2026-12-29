@@ -1,0 +1,27 @@
+{
+ "embed": {
+  "exit_code": 0,
+  "seconds": 580.7,
+  "command": "python -m tpc.bench.embed_beir --out /work/emb_beir_nq_1048576 --rows 1048576"
+ },
+ "work": {
+  "exit_code": 0,
+  "seconds": 199.9,
+  "command": "python -m tpc.bench.retrieval run --corpus /work/emb_beir_nq_1048576/corpus.pt --queries /work/emb_beir_nq_1048576/queries.pt --bits 3,4 --k 1,10,100 --work-queries 256 --no-kernel"
+ },
+ "kernel_524288": {
+  "exit_code": 0,
+  "seconds": 56.5,
+  "command": "python -m tpc.bench.retrieval run --corpus /work/emb_beir_nq_1048576/corpus.pt --queries /work/emb_beir_nq_1048576/queries.pt --bits 4 --k 1 --work-queries 8 --block-n 128 --kernel-m 1,16"
+ },
+ "kernel_1048576": {
+  "exit_code": 0,
+  "seconds": 56.5,
+  "command": "python -m tpc.bench.retrieval run --corpus /work/emb_beir_nq_1048576/corpus.pt --queries /work/emb_beir_nq_1048576/queries.pt --bits 4 --k 1 --work-queries 8 --block-n 256 --kernel-m 1,16"
+ },
+ "rotation": {
+  "exit_code": 0,
+  "seconds": 76.5,
+  "command": "python -m tpc.bench.rotation run --cache /work/emb_beir_nq_1048576/states.pt --rows 512 --groups 64 --avg 2,3 --device cuda --threads 8"
+ }
+}

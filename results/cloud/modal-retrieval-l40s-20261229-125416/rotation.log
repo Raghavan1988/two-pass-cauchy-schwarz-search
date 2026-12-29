@@ -1,0 +1,11 @@
+rotation-20261229-210936-9df705: 1048576 rows x 768, torch.bfloat16; axes and bits fitted on 2428 queries, searched with 512 other queries. sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens
+axes       group plan                           bits  gate  native mean    p50     p95     max fallb  bytes of one step and ratio to the reference, batch 1, 8, 16
+original     128 4 bits everywhere (reference)  4.00  PASS         14.6      7      55     209     0    434.1 MB 1.00x    434.3 MB 1.00x    434.5 MB 1.00x
+original      64 4 bits everywhere              4.00  PASS         12.3      6      43     155     0    453.0 MB 1.04x    453.1 MB 1.04x    453.3 MB 1.04x
+original      64 3 bits everywhere              3.00  PASS        105.0     29     438    3486     0    352.5 MB 0.81x    353.6 MB 0.81x    354.9 MB 0.82x
+turned        64 3 bits everywhere              3.00  PASS        104.1     27     406    3202     0    357.2 MB 0.82x    358.3 MB 0.83x    359.6 MB 0.83x
+turned        64 2 bits on average              2.00  PASS         10.5      4      32     305     0    241.7 MB 0.56x    241.8 MB 0.56x    242.0 MB 0.56x
+turned        64 2 bits, at least 2 each        2.00  PASS      39038.8   6651  178112  935977     0    316.3 MB 0.73x    644.5 MB 1.48x    922.6 MB 2.12x
+turned        64 3 bits on average              3.00  PASS          3.4      2      10      59     0    344.5 MB 0.79x    344.5 MB 0.79x    344.5 MB 0.79x
+turned        64 3 bits, at least 2 each        3.00  PASS          8.5      4      28     118     0    357.1 MB 0.82x    357.1 MB 0.82x    357.2 MB 0.82x
+GATE PASS (certified search, compared with the full native scan; bytes are a model, not a time)

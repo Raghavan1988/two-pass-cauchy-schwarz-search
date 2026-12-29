@@ -1,0 +1,15 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+BeIR/nq: 2681468 passages on the hub, 1048576 kept (4201 of them labelled); 1024 test and 2428 fit questions
+embedded 512 of 1048576
+embedded 102912 of 1048576
+embedded 205312 of 1048576
+embedded 307712 of 1048576
+embedded 410112 of 1048576
+embedded 512512 of 1048576
+embedded 614912 of 1048576
+embedded 717312 of 1048576
+embedded 819712 of 1048576
+embedded 922112 of 1048576
+embedded 1024512 of 1048576
+embedded 512 of 3452
+{"src": "sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens", "data": "BeIR/nq", "model": "sentence-transformers/all-mpnet-base-v2", "passages_on_hub": 2681468, "n": 1048576, "d": 768, "labelled_passages": 4201, "test": 1024, "fit": 2428, "nearest_is_labelled": 471}

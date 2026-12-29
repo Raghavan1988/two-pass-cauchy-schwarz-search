@@ -1,0 +1,11 @@
+
+retrieval-20261229-210742-f5b884  NVIDIA L40S (modal)  corpus 1048576 x 768  data: CAPTURE
+closeness bits top-k method      exact certified   native      p95 fallback  traffic
+     None    4     1 seeded      8/8      0.000%   0.001%   0.005%     0.0%    0.14x
+     None    4     1 interval    8/8      0.000%   0.007%   0.017%     0.0%    0.14x
+
+top-1 with the Triton kernel, corpus in BF16, 524288 rows
+closeness   M   bf16 us  two-pass us  speed-up  blocks re-scored
+     None   1    1171.8        313.6     3.74x       5.1 of 32768
+     None  16    1255.0        332.3     3.78x      10.8 of 32768
+GATE PASS
