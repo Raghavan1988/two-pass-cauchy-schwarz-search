@@ -42,6 +42,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | GPU | NVIDIA GeForce RTX 4090 Laptop GPU, 16 GB | Models up to about 8 GB of weights for serving runs |
 | Driver | 580.196.07 | The pinned torch is a CUDA 13 build and needs the 580 series or newer |
 | Power | The GPU runs at its 115 W cap under load | Unpinned, each implementation settles at its own clock. Record the clock; use `--clock` for an equal-clock comparison |
+| Mains power | The power cord has a loose contact, so the laptop can drop to battery without notice | Check `/sys/class/power_supply/AC0/online` (1 = mains) before every timed run and read `ac_online_min` in its record afterwards |
 | sudo | Passwordless for `/usr/bin/nvidia-smi` only | `--clock` works. Nothing else may use sudo |
 | Python | 3.12 in `.venv/`, managed with `uv` | Never install into the system or a conda base environment |
 | Pins | torch 2.14.0, triton 3.8.0, vLLM 0.35.0, transformers 5.25.1 (`requirements.lock`) | The vLLM plugin refuses any other vLLM version |
@@ -107,7 +108,7 @@ python -m tpc.bench.indexer run                                  # synthetic; --
 python -m tpc.bench.retrieval run
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --arms stock,two-pass,marlin-int4,bf16-direct --verify
-python -m tpc.e2e.run replay --run <verify run id> --cache cache/states_qwen3-4b.pt   # re-score the tokens that differed from vLLM's head (CPU)
+python -m tpc.e2e.run replay --run <verify run id> [--cache cache/states_qwen3-4b.pt]   # the verify gate again on a recorded run (CPU)
 python -m tpc.bench.head_bits run --cache cache/states_qwen3-4b.pt   # can the first pass use fewer than 4 bits? (work, not time)
 
 python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B   # all of the above, short
@@ -127,24 +128,31 @@ Every benchmark has a `report` sub-command that re-prints a recorded run without
    back to the full native scan, and the fallback is counted and reported.
 4. **Comparisons stay strict.** A bound never settles a tie. Tied candidates are scored natively; the lower id wins.
 5. **The native scorer is pinned.** Say which one a result is exact against. Do not swap it to make numbers agree.
+   In a vLLM verify run the count of tokens that differ from vLLM's own head is a reported number; the gate is the
+   replay of every differing token against `tpc/arith.py`. More differing tokens than saved cases, or missing head
+   weights, is never a pass.
 6. **No fabricated numbers.** Every number in the README, the worklog or a summary comes from a line in
    `results/*.jsonl` (quote the run id) or is marked as cited from someone else.
 7. **Append-only results.** Never edit or delete a line in `results/*.jsonl`.
 8. **Label the data.** Synthetic or captured, in the record and wherever the number is quoted.
 9. **One GPU job at a time.** Timed runs take a file lock (`/tmp/tpc-gpu0.lock`). Do not run installs, downloads or
    the test suite during a timed run.
-10. **Clocks.** Runs are unpinned by default. `--clock MHZ` pins the clock and always releases it. After a killed
+10. **Mains power.** Never time anything on battery: the GPU is throttled. Check the power source before a timed
+    run. Every record carries `ac_online_min` and `on_battery_samples`; a timed record with `ac_online_min = 0` is
+    not evidence, and `tpc.e2e.run` marks such a timed run invalid. Runs that count and compare (gates, verify runs,
+    work studies) are not affected.
+11. **Clocks.** Runs are unpinned by default. `--clock MHZ` pins the clock and always releases it. After a killed
     pinned run: `sudo -n nvidia-smi -rgc`.
-11. **Weights are never changed.** The low-bit copy is extra data. Model weights, KV caches and attention itself stay
+12. **Weights are never changed.** The low-bit copy is extra data. Model weights, KV caches and attention itself stay
     as the model defines them.
-12. **vLLM version.** The plugin patches internal methods of vLLM 0.35.0 and refuses to start on any other version.
+13. **vLLM version.** The plugin patches internal methods of vLLM 0.35.0 and refuses to start on any other version.
     Porting it to a new version means re-reading those methods, not relaxing the check.
-13. **Paid cloud runs need the user's go-ahead**, one run at a time, with the expected cost stated. The Modal smoke
+14. **Paid cloud runs need the user's go-ahead**, one run at a time, with the expected cost stated. The Modal smoke
     test is the only exception. Never upload `cache/`, `results/raw/` or private notes.
-14. **Private notes stay private.** Files matching `*.local.md` and the git-ignored brief in the repo root are never
+15. **Private notes stay private.** Files matching `*.local.md` and the git-ignored brief in the repo root are never
     committed, quoted or uploaded.
-15. **No claim of novelty** without a fresh search, and keep `docs/PRIOR_ART.md` current.
-16. **Worklog.** Every session ends with a dated entry in `worklog.md`: what ran, the key number with its run id, and
+16. **No claim of novelty** without a fresh search, and keep `docs/PRIOR_ART.md` current.
+17. **Worklog.** Every session ends with a dated entry in `worklog.md`: what ran, the key number with its run id, and
     what it means. Keep failed attempts.
 
 ## Adding an application

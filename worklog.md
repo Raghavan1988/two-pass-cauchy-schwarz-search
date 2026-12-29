@@ -324,3 +324,71 @@ entry is left as written.
 
 `docs/ROADMAP.md`: the fitted rotation for retrieval is in the backlog with its stopping order; the open review
 bugs and the decision on the verify check are listed. No bug was fixed in this session.
+
+## 2026-12-29 — the verify gate now replays against the pinned scorer
+
+A gate change, asked for and approved by the user. No GPU run.
+
+- **Before:** a verify run of the two-pass arm failed if any token differed from vLLM's own head. That cannot hold
+  (4 of 292,727 in `e2e-two-pass-verify-20261228-230439-9a0033`, all rounding near-ties).
+- **Now, check A:** the count against vLLM's head is printed and recorded for every verify arm, as a number.
+- **Now, check B, the gate:** after the servers have stopped, every differing token of a two-pass verify run is
+  scored again on the CPU with `tpc/arith.py` (one rounding to BF16, lower id on a tie). PASS only if the head
+  returned the pinned scorer's token in every case and every differing token was saved. More differing tokens than
+  saved cases (the plugin keeps 64) is FAIL. Missing or wrong-model head weights is NOT RUN, with an error exit.
+- Marlin INT4 and the plain BF16 control are not gated this way. The control was in the old "must equal vLLM" list;
+  its promise is vLLM's arithmetic, not the pinned scorer, so its count is now only reported. It has no verify run
+  on record.
+- The plugin was not changed. The cap stays at 64: at the measured rate of one differing token in 73,000 that covers
+  several million tokens, and a run far above it should fail loudly, not be replayed quietly.
+
+Checked on the recorded run, nothing edited in existing records:
+
+- `e2egate-20261229-073759-9708ba`: check A 4 of 292,727 (0.0014%); check B GATE PASS, 4 of 4, all 4 saved.
+- `e2egate-20261229-073807-3f54eb` (`e2e-two-pass-verify-20261228-224012-cf93a6`): 0 of 28,969; GATE PASS, nothing
+  to replay.
+- `e2egate-20261229-073806-fb36ee`: the same run with the Qwen3-0.6B states file on purpose: GATE NOT RUN, exit 1.
+  The record stays; the report shows the latest PASS or FAIL in preference to a NOT RUN.
+
+Limits: the gate looks only at tokens on which the two heads differ; agreement elsewhere rests on the kernel's own
+gate and adversarial suite. The pinned scorer of the replay is `tpc/arith.py`, while the kernel's own gate compares
+with the kernel's full scan. That the two have the same bits is not shown by any test; if they differed on a near-tie
+the gate would FAIL, not pass, so the gap is on the safe side. `mismatches.pt` is git-ignored, so the replay cannot be
+repeated from a clone.
+
+Tests: 7 new in `tests/test_e2e.py` (PASS, FAIL on a wrong token, FAIL on more differing tokens than saved cases,
+NOT RUN without weights and with another model's weights, PASS with nothing to replay, approximate arms not gated).
+
+## 2026-12-29 — power audit: were the runs of 2026-12-28 on mains or on battery?
+
+The user pointed out that the laptop's power cord has a loose contact. Until today no record said which power
+source a run had. Two sources were checked afterwards.
+
+**The system's battery log** (`/var/lib/upower/history-*`, system data, not in `results/`): charging from 19:44,
+full at 21:08, and on mains through the night, with one entry "discharging" at 23:05:43 that was back to
+"pending-charge" by 23:07:44. The log has an entry every one to two minutes at best, so a shorter drop could be
+missing from it.
+
+**The GPU's own power draw in the records:**
+
+- Every Qwen3-4B serving run of the day drew 114 to 115 W on average, which is the GPU's cap, with the lowest
+  graphics clock of any timed run at 1,410 MHz. That holds for the latency series `e2e-20261228-222154-96cd00` (12
+  timed runs, 22:21 to 22:40), the first series `e2e-20261228-210622-0b84a9` and the accidental series
+  `e2e-20261228-235330-9b5f50`. A GPU on battery cannot draw that.
+- The kernel benchmarks (`head_bench.jsonl`, `spec_bench.jsonl`, `retrieval_bench.jsonl`, 20:40 to 21:16) fall in
+  the time the log shows as charging.
+- **The one drop falls into `e2e-two-pass-verify-20261228-230439-9a0033`** (23:04:39 to 23:16:34): its lowest clock
+  is 210 MHz, against 1,365 MHz or more in every other Qwen3-4B run. That run is a verify run. Its timings were
+  never used, and its results are counts (tokens compared, answers correct), which a slow GPU does not change.
+- The rotation timing `headturn-20261228-233535-3c96aa` ran at 23:35, after the drop, with the clock pinned.
+
+So: no sign that a timed result of 2026-12-28 was taken on battery, and one drop that hit an untimed run. This is an
+audit after the fact, not a measurement: the records of that day carry no power-source field.
+
+**From now on** (`tpc/bench/common.py`): the monitor samples the power source with the clock, every record carries
+`ac_online_min` and `on_battery_samples`, a timed benchmark prints a warning when it starts on battery, and
+`tpc.e2e.run` marks a timed serving run with any battery sample invalid. Verify runs are exempt: they are not timed.
+`AGENTS.md` has the rule. At the time of writing the laptop is on battery (since about 07:20); only tests and the
+CPU replay ran today, nothing timed.
+
+`python -m pytest -q`: 283 passed, 3 skipped.

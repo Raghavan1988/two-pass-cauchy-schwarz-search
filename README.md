@@ -144,7 +144,12 @@ a second stock run to show the run-to-run noise. Other jobs ran beside this seri
   (`e2ereplay-20261228-235745-1550d6`, GATE PASS): in all 4 the two-pass head returned the pinned native scorer's
   token. Each is a score within 0.00004 of a BF16 rounding midpoint that vLLM's matmul and the pinned scorer round
   to different sides. In FP64 the two-pass token has the higher score in 3 cases and vLLM's in 1.
-- The run command still expects 0 differences from vLLM's head and exited with an error on this series.
+- **The gate of a verify run** is therefore the replay, not a count of zero: every token that differs from vLLM's
+  head is re-scored with the pinned scorer, and the run fails if the two-pass head disagrees with it in any case, or
+  if more tokens differ than the plugin saved (64 per server). The count against vLLM's head is always reported as a
+  number. Marlin INT4 is not gated this way; its count is its result
+  ([docs/METHOD.md](docs/METHOD.md), "The serving gate"). The series above was run under the old check, which
+  demanded zero and ended with an error; under the new gate it passes (`e2egate-20261229-073759-9708ba`).
 
 ### Can the first pass read fewer than 4 bits?
 
@@ -284,7 +289,7 @@ python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt          # add --c
 python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt
 python -m tpc.bench.indexer run
 python -m tpc.bench.retrieval run
-python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify
+python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify           # the gate reads the head weights from cache/states_qwen3-4b.pt
 ```
 
 Each benchmark appends to `results/*.jsonl` and has a `report` sub-command that re-prints a recorded run without a

@@ -11,8 +11,10 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] Held-out prompts, Marlin INT4 and a plain BF16 control inside vLLM; answer accuracy on 1,119 questions.
 - [x] A first pass below 4 bits (fewer bits, fewer dimensions, fitted and random rotations, block-wise rotations,
       a 4-bit middle level). Result: about 18% fewer modelled bytes at best; not worth a kernel on this head.
-- [ ] Decide what the verify check of `tpc.e2e.run` demands. It expects 0 differences from vLLM's head, and 4 of
-      292,727 tokens differ while all 4 equal the pinned scorer. Changing it changes a gate: the user's call.
+- [x] The verify check of `tpc.e2e.run`: the count against vLLM's head is reported, the gate is the replay of every
+      differing token against the pinned scorer (`docs/METHOD.md`, "The serving gate"). Decided by the user.
+- [ ] The saved cases of a verify run (`mismatches.pt`) are git-ignored, so a gate cannot be re-run from a clone.
+      Store them in a small text form if that matters.
 - [ ] Accuracy with more than one run per head, a second dataset, and a calibrated INT4 head as the baseline.
 - [ ] A second and third model family (the head width and vocabulary change the balance): Qwen3-8B, a Llama, a Gemma.
 - [ ] Data-centre GPUs (L4, L40S, H100) through `cloud/modal_app.py --tier full`. Memory bandwidth differs a lot from

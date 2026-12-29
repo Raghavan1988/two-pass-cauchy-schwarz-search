@@ -96,10 +96,44 @@ scorer has to be pinned, down to its arithmetic.
 | `tpc/linear.py`, `tpc/indexer/` | Products are exact in a wider type (FP32 for BF16 and FP16 inputs, FP64 for FP32 inputs), summed in a fixed pairwise tree, rounded once. A score has the same bits in a full scan, in a re-score of five candidates, on CPU and on GPU (`tpc/arith.py`, tested in `tests/test_gpu.py`). |
 | `tpc/head/kernel.py` | The kernel's own full scan, `head(x, prune=False)`: the same arithmetic as its second pass, applied to every block. |
 
-The Triton head and PyTorch's `F.linear(...).argmax()` are two scorers of the same formula. They agreed on every
-state measured so far (see the README), but agreement between them is counted, not guaranteed. The indexer's
+The Triton head and PyTorch's `F.linear(...).argmax()` are two scorers of the same formula. Agreement between them
+is counted, not guaranteed, and it is not complete (next section). The indexer's
 native scorer here is an FP64 oracle, not the arithmetic of any serving backend: matching a backend bit for bit means
 pinning that backend's data type, order and tie rule first.
+
+### The serving gate
+
+Inside vLLM a verify run computes vLLM's own head next to the two-pass head on every step. Two checks follow, and
+they are not of the same kind.
+
+| | What it is | What it decides |
+|---|---|---|
+| **Check A** | The number of compared tokens that differ from vLLM's own head | Nothing. It is printed and recorded for every verify arm |
+| **Check B** | Every differing token is scored again on the CPU with `tpc/arith.py`: exact products, the fixed tree sum, one rounding to BF16, lower id on a tie. The head must have returned that scorer's token in every case | `GATE PASS` or `GATE FAIL`, and the exit code |
+
+**Why Check A cannot be the gate.** vLLM's head is a BF16 matmul that adds the same products in another order. A
+sum that lands next to a midpoint between two BF16 values can round up in one order and down in the other. Scores
+near 32 are 0.25 apart in BF16, so two candidates that are 0.14 apart before rounding can change places or tie.
+Measured: 4 of 292,727 tokens differed (`e2e-two-pass-verify-20261228-230439-9a0033`), each with one score within
+0.00004 of a rounding midpoint, and in all 4 the two-pass head returned the pinned scorer's token
+(`e2egate-20261229-073759-9708ba`). In FP64 the two-pass token had the higher score in 3 of them and vLLM's in 1:
+neither head is "the right one", they are two roundings of the same formula. Demanding zero differences would
+demand vLLM's summation order, which the method never promised and a different BLAS build would break again.
+
+**What Check B does and does not show.**
+
+- It checks the claim of this section at exactly the places where the two heads disagree: the selected id is the
+  pinned scorer's. A candidate that was ruled out wrongly would show up here as a FAIL.
+- It is silent about tokens on which the two heads agree. Those are covered by the kernel's own gate and
+  adversarial suite, which compare with the full scan on every row.
+- **No sampling.** The plugin saves at most 64 differing cases per server. A run with more differing tokens than
+  saved cases is `GATE FAIL` ("not fully covered"), whatever the saved ones show.
+- **No weights, no verdict.** Without the served model's head weights the result is `GATE NOT RUN`, and the command
+  ends with an error. A run without any differing token passes with nothing to replay.
+- It applies only to arms that promise the pinned scorer's token (two-pass). Marlin INT4 is approximate and the
+  plain BF16 control is vLLM's own arithmetic: for both, the count of Check A is the result.
+- It runs on the CPU after the last server has stopped. A timed run never computes a second head and never saves a
+  case.
 
 ## 5. Numeric care
 
