@@ -19,6 +19,10 @@ native(m, ids) -> the native scores of those ids for row m. Optional:
     tighten(m, ids) -> (lo, hi)   a costlier bound, applied only to candidates the first one left undecided
     valid [M, N]                  candidates a row may select; a row with fewer than k valid ones returns them all, -1 padded
     ok [M]                        False sends the row to the full native scan (counted in `fallback`)
+
+A row is certified only if `ok` says so AND every lo and hi of its valid candidates is a finite number: a bound that overflowed
+or is NaN certifies nothing, and such a row takes the full native scan. Masked candidates are excluded by id, at every step
+(seeds, survivors, accepted and rejected sets), never by a sentinel score that a valid candidate could tie.
 """
 from __future__ import annotations
 
@@ -44,13 +48,15 @@ class Selection:
         return cls(torch.full((m, k), -1, dtype=torch.int64, device=device), z(), z(), z(), z(), torch.zeros(m, dtype=torch.bool, device=device))
 
 
-def _rows(lo, k, valid, ok):
+def _rows(lo, hi, k, valid, ok):
     """Per row: (m, ids of valid candidates or None for all, k capped at their number, certified?)."""
     m_rows, n = lo.shape
     for m in range(m_rows):
         ids = None if valid is None else valid[m].nonzero()[:, 0]
         nv = n if ids is None else len(ids)
-        yield m, ids, min(k, nv), nv, (True if ok is None else bool(ok[m]))
+        l, h = (lo[m], hi[m]) if ids is None else (lo[m][ids], hi[m][ids])
+        finite = bool(torch.isfinite(l).all() and torch.isfinite(h).all())
+        yield m, ids, min(k, nv), nv, finite and (True if ok is None else bool(ok[m]))
 
 
 def _scan(out: Selection, m, ids, kk, nv, native, n, fallback, ordered=True):
@@ -79,24 +85,25 @@ def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tigh
     """
     n, dev = lo.shape[1], lo.device
     out = Selection.empty(len(lo), k, dev)
-    for m, ids, kk, nv, certified in _rows(lo, k, valid, ok):
+    for m, ids, kk, nv, certified in _rows(lo, hi, k, valid, ok):
         if kk == 0:
             continue
         if kk == nv or not certified:
             _scan(out, m, ids, kk, nv, native, n, not certified)
             continue
         g, h = guess[m], hi[m]
+        on = torch.ones(n, dtype=torch.bool, device=dev)              # the candidates this row may select
         if ids is not None:
-            off = torch.ones(n, dtype=torch.bool, device=dev)
-            off[ids] = False
-            g, h = g.masked_fill(off, float("-inf")), h.masked_fill(off, float("-inf"))
-        seeds = g.topk(kk).indices
+            on[:] = False
+            on[ids] = True
+        pool = torch.arange(n, device=dev) if ids is None else ids
+        seeds = pool[g[pool].nan_to_num(nan=float("-inf"), posinf=float("inf"), neginf=float("-inf")).topk(kk).indices]      # leaders among the valid ids only
         if extra is not None:
             e = extra[m][extra[m] >= 0]
             e = (e if ids is None else e[torch.isin(e, ids)]).unique()
             seeds = e if not leaders and len(e) >= kk else torch.cat([seeds, e]).unique()
         floor = native(m, seeds).topk(kk).values[-1]
-        alive = ~(h < floor)                                          # NaN compares false: out only on a true hi < floor
+        alive = ~(h < floor) & on                                     # NaN compares false: out only on a true hi < floor
         alive[seeds] = True
         if tighten is not None:
             alive[seeds] = False
@@ -118,28 +125,30 @@ def interval(lo, hi, native, k: int, batch: int | None = None, tighten=None, val
     """
     n, dev = lo.shape[1], lo.device
     out = Selection.empty(len(lo), k, dev)
-    for m, ids, kk, nv, certified in _rows(lo, k, valid, ok):
+    for m, ids, kk, nv, certified in _rows(lo, hi, k, valid, ok):
         if kk == 0:
             continue
         if kk == nv or not certified:
             _scan(out, m, ids, kk, nv, native, n, not certified, ordered)
             continue
         l, h = lo[m].clone(), hi[m].clone()
+        off = torch.zeros(n, dtype=torch.bool, device=dev)            # masked candidates: excluded by id below, not by their score
         if ids is not None:
-            off = torch.ones(n, dtype=torch.bool, device=dev)
+            off[:] = True
             off[ids] = False
-            l[off], h[off] = float("-inf"), float("-inf")             # below every valid candidate: ruled out by tau_L
+            l[off], h[off] = float("-inf"), float("-inf")             # keeps them out of tau_L and tau_U (valid ends are finite)
         exact = torch.zeros(n, dtype=torch.bool, device=dev)
         tightened = tighten is None
         while True:
             tau_l, tau_u = l.topk(kk).values[-1], h.topk(kk + 1).values[-1]
-            rej, acc = h < tau_l, l > tau_u
+            rej, acc = (h < tau_l) | off, (l > tau_u) & ~off
             und = ~(rej | acc | exact)
             cand = und.nonzero()[:, 0]
             if not len(cand):
                 break
             if not tightened:
-                tl, th = tighten(m, cand)
+                tl, th = tighten(m, cand)                             # a non-finite tighter bound says nothing: keep the first one
+                tl, th = torch.where(torch.isfinite(tl), tl, l[cand]), torch.where(torch.isfinite(th), th, h[cand])
                 l[cand], h[cand] = torch.maximum(l[cand], tl), torch.minimum(h[cand], th)
                 out.n_tight[m], tightened = len(cand), True
                 continue
@@ -151,7 +160,7 @@ def interval(lo, hi, native, k: int, batch: int | None = None, tighten=None, val
         win = acc.nonzero()[:, 0]
         edge = (~(rej | acc)).nonzero()[:, 0]                         # all scored natively by now, ids ascending
         out.n_accept[m] = int((acc & ~exact).sum())
-        out.n_reject[m] = int((rej & ~exact).sum()) - (n - nv)        # ruled out by a bound alone
+        out.n_reject[m] = int((rej & ~exact & ~off).sum())            # valid candidates ruled out by a bound alone
         if ordered:
             todo = win[~exact[win]]
             if len(todo):

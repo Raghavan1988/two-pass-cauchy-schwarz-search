@@ -271,3 +271,35 @@ def test_unknown_options_are_refused():
         idx.search(q, w, 4, method="approximate")
     with pytest.raises(ValueError):
         idx.search(q, w, 4, joint_on="some")
+
+
+@pytest.mark.parametrize("method", ["seeded", "interval"])
+def test_a_bound_that_overflows_to_fp32_never_lets_a_masked_key_win(method):
+    """The case of the outside reviews: finite in FP64, infinite after the rounding to FP32. Key 0 is masked and must not be returned."""
+    idx = IndexerIndex(torch.ones(3, 128), bits=4)
+    q, w = torch.full((1, 1, 128), 1e10), torch.full((1, 1), -1e30)
+    valid = torch.tensor([[False, True, True]])
+    want = idx.reference(q, w, 1, valid=valid)
+    sel = idx.search(q, w, 1, method=method, valid=valid)
+    assert want.tolist() == [[1]] and sel.ids.tolist() == [[1]]
+    assert sel.fallback.tolist() == [True] and sel.n_reject.tolist() == [0]      # not certified: a counted full scan of the valid keys
+    assert sel.n_exact.tolist() == [2]
+
+
+@pytest.mark.parametrize("method", ["seeded", "interval"])
+def test_selection_excludes_masked_ids_by_id_not_by_score(method):
+    """Straight on tpc/select.py: non-finite ends on valid candidates mean a fallback, and counts never go negative."""
+    from tpc import select
+
+    score = torch.tensor([[5.0, 1.0, 4.0, 3.0, 2.0, 0.5]])
+    valid = torch.tensor([[False, True, True, True, True, True]])                # the best candidate is masked
+    native = lambda m, ids: score[m, ids]                                         # noqa: E731
+    for lo, hi, fall in ((score - 0.6, score + 0.6, False), (torch.full_like(score, float("-inf")), score + 0.6, True),
+                         (score - 0.6, torch.full_like(score, float("nan")), True)):
+        args = (lo, hi, score, native, 2) if method == "seeded" else (lo, hi, native, 2)
+        sel = getattr(select, method)(*args, valid=valid)
+        assert sorted(sel.ids[0].tolist()) == [2, 3] and sel.fallback.tolist() == [fall]
+        assert int(sel.n_reject) >= 0 and int(sel.n_exact) + int(sel.n_reject) + int(sel.n_accept) <= 5
+    lo, hi = score - 0.1, score + 0.1                                             # tight ends: masked id 0 is never counted as ruled out
+    sel = select.interval(lo, hi, native, 2, valid=valid)
+    assert sel.ids.tolist() == [[2, 3]] and int(sel.n_reject) == 3 and int(sel.n_accept) == 2

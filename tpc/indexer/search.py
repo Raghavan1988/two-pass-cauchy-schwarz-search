@@ -62,7 +62,8 @@ class IndexerIndex:
             jl, jh = cert.BOUNDS[kind](s)
             lo, hi = torch.maximum(lo, jl), torch.minimum(hi, jh)
         lo, hi = cert.finish(s, lo, hi)
-        return ARITH.round(lo), ARITH.round(hi), torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1)
+        lo, hi = ARITH.round(lo), ARITH.round(hi)                     # the rounding to FP32 can overflow: check after it
+        return lo, hi, torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1)
 
     def search(self, q, w, k: int, method: str = "interval", bound: str = "joint", joint_on: str = "all", batch: int | None = None,
                valid=None, ordered: bool = False, rows: int = 4) -> select.Selection:
@@ -84,8 +85,8 @@ class IndexerIndex:
                     tl, th = cert.finish(sub, *cert.BOUNDS[kind](sub))
                     return ARITH.round(tl)[0], ARITH.round(th)[0]
             lo, hi = cert.finish(s, lo, hi)
-            ok = torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1)
             lo, hi = ARITH.round(lo), ARITH.round(hi)
+            ok = torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1)    # after the rounding to FP32, which can overflow
             native = lambda m, ids, qc=qc, wc=wc: self.native(qc[m:m + 1], wc[m:m + 1], ids)[0]            # noqa: E731
             v = None if valid is None else valid[i:i + rows]
             if method == "seeded":
