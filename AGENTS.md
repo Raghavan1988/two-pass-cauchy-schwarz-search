@@ -72,14 +72,17 @@ tpc/bench/states.py        capture hidden states and head weights from a model (
 tpc/bench/head_check.py    correctness gate of the Triton head
 tpc/bench/head_adversarial.py  adversarial suite for the Triton head
 tpc/bench/head.py          head latency
+tpc/bench/head_bits.py     work study: could the head's first pass read less? Fewer bits, fewer dimensions, turned axes (work counts; only `turn` is timed)
 tpc/bench/spec.py          speculative verification: step time and seed study
 tpc/bench/indexer.py       indexer pruning study (synthetic, or --capture for real tensors)
 tpc/bench/retrieval.py     retrieval: pruning study and kernel time
 tpc/bench/suite.py         one entry point for all of it, on any machine
-tpc/e2e/                   start and stop vLLM, streaming client (TTFT, TPOT), the stock against two-pass run
+tpc/e2e/                   start and stop vLLM, streaming client (TTFT, TPOT), runs with four heads (stock, two-pass,
+                           Marlin INT4, plain BF16), answer scoring, replay of tokens that differed from vLLM's head
 cloud/modal_app.py         the suite on a Modal GPU
 cloud/runpod_bootstrap.sh  the suite on a rented pod (untested)
 traces/gsm8k_200.jsonl     the fixed request trace. Never regenerate it
+traces/gsm8k_heldout.jsonl the other 1,119 GSM8K test questions, not used during development
 tests/                     pytest. CPU by default; tests marked `gpu` skip without CUDA
 results/                   append-only JSONL records (see results/README.md)
 cache/                     captured tensors. Git-ignored, never uploaded
@@ -103,6 +106,9 @@ python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt
 python -m tpc.bench.indexer run                                  # synthetic; --capture <file> for real tensors
 python -m tpc.bench.retrieval run
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify
+python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --arms stock,two-pass,marlin-int4,bf16-direct --verify
+python -m tpc.e2e.run replay --run <verify run id> --cache cache/states_qwen3-4b.pt   # re-score the tokens that differed from vLLM's head (CPU)
+python -m tpc.bench.head_bits run --cache cache/states_qwen3-4b.pt   # can the first pass use fewer than 4 bits? (work, not time)
 
 python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B   # all of the above, short
 modal run cloud/modal_app.py                                     # the smoke tier on a Modal L4

@@ -23,13 +23,15 @@ Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
 | Application | Data | Same answer as the native scan | Result |
 |---|---|---|---|
 | Output head, kernel alone | Real | 0 errors on 14,386 states | 436–534 µs against 1,421–1,485 µs for the BF16 head: **2.8–3.4× faster** |
-| Output head inside vLLM 0.35.0 | Real requests | 0 different tokens in 1,796 verified steps | Time per output token **−5.6%**, tokens per second +6.0%. Time to first token: no measured change |
+| Output head inside vLLM 0.35.0 | Real requests, held-out prompts | 4 of 292,727 tokens differ from vLLM's own head; all 4 equal the pinned native scorer | Time per output token **−5.6%**, tokens per second +6.1%. Level with Marlin INT4 (within 0.3%), which lost 1.8 points of GSM8K accuracy; two-pass lost none |
 | Speculative verification step | Real | 0 wrong targets of 256 | 451–471 µs against 1,407–1,441 µs: **about 3.1× faster** |
 | Embedding search, top-1 | Synthetic | Exact in every setting | 4.1–4.5× faster when neighbours stand out. **0.73× (slower)** on structureless data at batch 16 |
 | Sparse-attention indexer | Synthetic | Exact in all 340 combinations tried | No kernel yet, so no latency. Modelled bytes read with an INT4 first pass: 0.31–0.52× with BF16 keys, 0.58–0.83× with FP8 keys and 4 heads, **above 1× (a loss)** with 64 signed heads |
 
-In short: the answer was exact everywhere it was tested. It is clearly faster where the winner stands apart from
-the rest, and marginal or slower where scores crowd together or the native values are already small.
+In short: the selected ids equalled the pinned native scan everywhere it was tested. It is clearly faster where the
+winner stands apart from the rest, and marginal or slower where scores crowd together or the native values are
+already small. Inside vLLM it is **not** token-identical to vLLM's own head: about one token in 73,000 is a rounding
+near-tie that the two scorers settle differently (see "Inside vLLM" below).
 
 ## What "exact" means
 
@@ -40,7 +42,9 @@ lower id). That is the whole claim.
 - It is not an approximation with good recall: no candidate is ever dropped on a guess. A row that cannot be
   certified falls back to the full native scan, and fallbacks are counted.
 - Two scorers of the same formula that add in a different order can round a near-tie differently. The repository
-  therefore pins the native arithmetic and counts disagreements with other scorers instead of assuming none.
+  therefore pins the native arithmetic and counts disagreements with other scorers instead of assuming none. This
+  was observed: 4 of 292,727 tokens differed from vLLM's matmul head, and in all 4 the two-pass head returned the
+  pinned scorer's token.
 
 [docs/METHOD.md](docs/METHOD.md) has the bound, the two selection rules with their proofs, and the rounding terms.
 
@@ -93,10 +97,79 @@ trace, 8 in flight, up to 256 output tokens, two server runs per arm in alternat
 | Time to first token, p50 | 59–67 ms | 55–65 ms | Ranges overlap: no measured change |
 
 - The head is about 1.4 ms of a 17 ms decode step, so removing 1 ms of it moves the whole step by about 6%.
-- In a separate verify run, vLLM's own head ran next to the kernel on all 1,796 steps: 0 tokens differed. In the
-  timed runs 3,592 steps used the kernel and 8 fell back (4 per server, during start-up).
+- In a separate verify run, vLLM's own head ran next to the kernel and the last saved counters showed 0 different
+  tokens in 1,796 steps. That version of the plugin saved its counters periodically and counted steps, not tokens,
+  so this does not show that every token was compared. The held-out runs below count every row. In the timed runs
+  3,592 steps used the kernel and 8 fell back (4 per server, during start-up).
 - The plugin handles plain greedy batches only. Sampling, logprobs, penalties, grammars and draft tokens fall back to
   vLLM's own path.
+
+### Held-out prompts, and Marlin INT4 as a head
+
+The 1,119 GSM8K test questions that were not in the development trace (`traces/gsm8k_heldout.jsonl`), with four
+heads: vLLM's own (stock), two-pass, vLLM's Marlin kernel over a round-to-nearest INT4 copy of the head
+(approximate, no calibration), and a plain BF16 matmul through the plugin (a control for the plugin's own effect).
+
+**Latency** (run series `e2e-20261228-222154-96cd00`): 128 requests, 8 in flight, up to 256 tokens, 3 server runs
+per head in rotating order, clock not pinned (1,611 to 1,651 MHz).
+
+| Head | Time per output token, p50 | p95 | Decode step | Tokens per second | KV cache, tokens |
+|---|---|---|---|---|---|
+| Stock | 17.224 ms | 17.414 ms | 16.973 ms | 443 | 31,744 |
+| Two-pass | 16.253 ms | 16.436 ms | 15.992 ms | 470 | 30,208 |
+| Marlin INT4 (approximate) | 16.206 ms | 16.365 ms | 15.944 ms | 474 | 30,208 |
+| Plain BF16 through the plugin | 17.259 ms | 17.423 ms | 16.984 ms | 442 | 31,744 |
+
+- Two-pass against stock: −5.6% time per output token, the same as on the development trace.
+- **Two-pass against Marlin INT4: +0.3% (slower).** The 13–17% gap of the kernel benchmark is 0.05 ms of a 16 ms
+  step in serving.
+- The control is level with stock (+0.2%, runs overlap), so the gain comes from the kernel.
+- Every generated token came from the head under test; 0 fallback steps.
+- The two quantized heads leave 4.8% less memory for the KV cache (30,208 against 31,744 tokens).
+
+**Accuracy** (run series `e2e-20261228-224151-2df282`): all 1,119 questions, up to 512 tokens, one run per head and
+a second stock run to show the run-to-run noise. Other jobs ran beside this series, so its timings are not used.
+
+| Head | Correct of 1,119 | Changed against stock run 1 (lost / gained) | Sign test | Tokens that differ from vLLM's own head |
+|---|---|---|---|---|
+| Stock, run 1 | 1,026 (91.7%) | | | |
+| Stock, run 2 | 1,025 (91.6%) | 11 / 10 | p = 1.00 | |
+| Two-pass | 1,025 (91.6%) | 9 / 8 | p = 1.00 | 4 of 292,727 (0.0014%) |
+| Marlin INT4 | 1,006 (89.9%) | 34 / 14 | p = 0.01 | 4,646 of 292,723 (1.59%) |
+
+- **At equal speed, Marlin INT4 lost 20 answers and two-pass stayed inside the noise of two stock runs.**
+- Limits: one run per head, one dataset, one model. A calibrated INT4 head may lose less than this
+  round-to-nearest one.
+- **Two-pass is not token-identical to vLLM's head.** The 4 differing tokens were re-scored on the CPU
+  (`e2ereplay-20261228-235745-1550d6`, GATE PASS): in all 4 the two-pass head returned the pinned native scorer's
+  token. Each is a score within 0.00004 of a BF16 rounding midpoint that vLLM's matmul and the pinned scorer round
+  to different sides. In FP64 the two-pass token has the higher score in 3 cases and vLLM's in 1.
+- The run command still expects 0 differences from vLLM's head and exited with an error on this series.
+
+### Can the first pass read fewer than 4 bits?
+
+A work study on 1,024 captured states (`tpc/bench/head_bits.py`, `results/head_bits.jsonl`). It counts tokens and
+models bytes read; it is an FP32 probe **without rounding terms, so it certifies nothing and measures no time**.
+
+| First pass | Tokens left for a native score, mean, of 151,936 | Run |
+|---|---|---|
+| 4 bits, groups of 128 (the kernel's setting) | 10.0 | `headbits-20261228-221113-fa3bdf` |
+| 3 bits | 8,256 | same |
+| 2 bits | 147,077 | same |
+| 3 bits after a rotation fitted to the hidden states | 1,142 (against 9,006 unrotated on the same split) | `headrotate-20261228-225054-eee8f7` |
+| 3 bits after a random rotation | 26,818 | `headrotate-20261228-230208-de6c0e` |
+
+- Fewer bits alone fail. A rotation onto the principal axes of the hidden states with more bits on the strong axes
+  helps a lot; a random rotation hurts.
+- With a 4-bit middle level for the survivors, the best setting that survives batching (about 3 bits, at least 2 per
+  group) reads 0.81–0.83× the bytes of the present first pass at batch 1 to 16, with a dense rotation or with
+  rotations inside blocks of 128 dimensions (`headcascade-20261228-234216-52092a`,
+  `headcascade-20261228-234829-103849`). Lower budgets read **more** than today at batch 8 and above (2 bits on
+  average: 1.16× and 1.28×), because the middle level must cover the survivors of every row in the batch.
+- The rotation itself is cheap: 4–5 µs per call in blocks of 128, 20–27 µs dense, at a pinned 1,260 MHz
+  (`headturn-20261228-233535-3c96aa`).
+- **Not built**: the head is about 0.5 ms of a 16 ms step, so 18% fewer bytes is at best about 0.6% of the time per
+  token. Rotations and unequal bit budgets are prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)).
 
 ## Speculative verification
 
@@ -247,7 +320,7 @@ The steps took 600 s, which is about $0.15 of L4 time at the list price below (a
 | Head latency, 151,936 × 1,024, batch 1 and 8 | 370.7 and 402.9 µs against 1,282.2 and 1,308.4 µs for BF16 (3.46× and 3.25×) | `headbench-20261229-052522-12e949` |
 | Speculative verification, 3 drafts | 389.7 µs against 1,279.0 µs (3.28×) | `spec-20261229-052615-8e1ece` |
 | Retrieval top-1, synthetic, 65,536 rows | 2.48× to 4.95× with a clear best match; 1.21× at batch 1 and **0.65× (slower) at batch 16** without one | `retrieval-20261229-052637-e5edc9` |
-| vLLM, 16 requests, one run per arm | TPOT p50 5.249 ms against 6.141 ms (−14.5%); 0 of 196 tokens differ from vLLM's own head | `e2e-20261229-052710-406962` |
+| vLLM, 16 requests, one run per arm | TPOT p50 5.249 ms against 6.141 ms (−14.5%); 0 differences in the last saved counters (196 steps, 764 rows; that version did not save final counters, so full coverage is not shown) | `e2e-20261229-052710-406962` |
 
 This is a smoke test: one 2-second round per setting and one server run per arm. It shows that the code builds, runs
 and passes its gates on a second GPU and driver. The speed figures are indications, not a benchmark. Its records
@@ -288,6 +361,12 @@ hour and is billed for as long as it exists.
   arithmetic of a serving backend.
 - **The vLLM plugin is tied to vLLM 0.35.0** and refuses any other version.
 - **Tail latency** of the two-pass head is wider than the plain head's.
+- **Not the same tokens as vLLM.** Exact means the pinned scorer's ids. Against vLLM's matmul head 4 of 292,727
+  tokens differed.
+- **Known open bugs** outside the measured paths: with a mask, `tpc/select.py` can return a masked id; the Triton
+  head gives wrong ids for non-contiguous weights (call `.contiguous()` first); the suite continues after a failed
+  gate; the Modal image installs direct pins, not `requirements.lock`.
+- **Accuracy evidence is one run per head** on one dataset.
 - **Not new.** See [docs/PRIOR_ART.md](docs/PRIOR_ART.md) before citing or building on this.
 
 ## Where things are

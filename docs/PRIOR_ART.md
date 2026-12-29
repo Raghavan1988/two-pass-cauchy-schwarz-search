@@ -59,6 +59,22 @@ Also relevant: [SparQ Attention](https://proceedings.mlr.press/v235/ribar24a.htm
 [HISA](https://arxiv.org/abs/2603.28458), [Louver](https://arxiv.org/abs/2605.06763) and
 [Sample-Guided Exact Top-K](https://arxiv.org/abs/2609.08450).
 
+## Rotations and unequal bit budgets
+
+Found by a short search on 2026-12-28, while testing whether the head's first pass could use fewer than 4 bits
+(`tpc/bench/head_bits.py`, sub-commands `dims`, `rotate` and `cascade`). Abstracts and search summaries were read, not
+the full papers.
+
+| Work | What it does | Difference from the probe |
+|---|---|---|
+| FEXIPRO (listed under Foundations) | Exact inner-product search with a lossless SVD rotation of the item matrix, so that the leading dimensions carry most of the score, plus integer approximation and pruning from partial products | The rotation is fitted to the items. The `dims` probe did the same with the head's weights and ruled out almost nothing |
+| Huang and Schultheiss, Block Quantization of Correlated Gaussian Random Variables (1963), and transform coding since | Turn the data onto its principal axes and give each axis its own number of bits | Compression with an average distortion; no search |
+| Ge, He, Ke, Sun: Optimized Product Quantization (CVPR 2013) | A learned rotation before product quantization | Approximate search |
+| [SAQ](https://arxiv.org/abs/2509.12086) | PCA, then segments of dimensions with a bit allocation found by dynamic programming | Approximate nearest-neighbour search |
+| [KV Cache Transform Coding for Compact Storage in LLM Inference](https://arxiv.org/abs/2511.01815) | PCA on KV caches with a bit budget spread over the components, fitted on a calibration set | Compression, not an exact search |
+| [TurboQuant](https://arxiv.org/abs/2504.19874) (ICLR 2026) | A random rotation that makes every coordinate alike, then one scalar quantizer for all coordinates, and a second stage for unbiased inner products | The opposite use of a rotation: it evens the energy out instead of concentrating it. Its guarantee is on the average error, not a bound per candidate |
+| [RaBitQ](https://arxiv.org/abs/2405.12497) | One bit per dimension after a random rotation, with an error bound on the distance estimate | Approximate search |
+
 ## What follows for this repository
 
 1. The generic certificate, the interval rule, the INT4 output head and the draft-token seed are prior art. They are
@@ -68,4 +84,7 @@ Also relevant: [SparQ Attention](https://proceedings.mlr.press/v235/ribar24a.htm
 3. Several authors report that conservative bounds ruled out little or nothing on real indexer data. The synthetic
    study in this repository shows the same risk. Real captured queries and keys decide the question, not synthetic
    tensors.
-4. This repository makes no claim of novelty. Any such claim needs a fresh literature and code search first.
+4. Rotating before quantizing, and giving directions unequal numbers of bits, are both prior art. The `rotate` and
+   `cascade` probes fit the rotation to the hidden states (the queries, not the items) and keep a bound per
+   candidate. The short search above did not find that combination, which proves nothing.
+5. This repository makes no claim of novelty. Any such claim needs a fresh literature and code search first.

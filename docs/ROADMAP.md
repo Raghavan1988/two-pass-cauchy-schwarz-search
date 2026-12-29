@@ -8,6 +8,12 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] Port the Triton head, its correctness gate and its adversarial suite. Gate passes on Qwen3-4B states.
 - [x] Latency against the BF16 head and vLLM's Marlin FP8 and INT4 heads, per call and at the tail.
 - [x] vLLM 0.35.0 plugin, with TTFT, TPOT and in-server step timing.
+- [x] Held-out prompts, Marlin INT4 and a plain BF16 control inside vLLM; answer accuracy on 1,119 questions.
+- [x] A first pass below 4 bits (fewer bits, fewer dimensions, fitted and random rotations, block-wise rotations,
+      a 4-bit middle level). Result: about 18% fewer modelled bytes at best; not worth a kernel on this head.
+- [ ] Decide what the verify check of `tpc.e2e.run` demands. It expects 0 differences from vLLM's head, and 4 of
+      292,727 tokens differ while all 4 equal the pinned scorer. Changing it changes a gate: the user's call.
+- [ ] Accuracy with more than one run per head, a second dataset, and a calibrated INT4 head as the baseline.
 - [ ] A second and third model family (the head width and vocabulary change the balance): Qwen3-8B, a Llama, a Gemma.
 - [ ] Data-centre GPUs (L4, L40S, H100) through `cloud/modal_app.py --tier full`. Memory bandwidth differs a lot from
       a laptop GPU, and so may the gain.
@@ -45,12 +51,22 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 
 - [x] Exact top-k in PyTorch for FP32 and BF16 corpora. Top-1 latency with the head kernel on a synthetic corpus.
 - [ ] A public embedding set with real queries (`--corpus`, `--queries`).
+- [ ] **Backlog: a fitted rotation with unequal bits for the first pass**, on that real embedding set. On the output
+      head it cut modelled bytes by about 18% (`headcascade-20261228-234829-103849`), too little there because the
+      head is a small part of a decode step. In retrieval the scan is most of the work. Order: energy spectrum of
+      the embeddings first (stop if it is flat), then the work study with batches counted, then the bound with
+      rounding terms in `docs/METHOD.md`, then a kernel. Expected cost for N rows of d dimensions (arithmetic, not
+      measured): one d × d matrix (0.3 MB in BF16 at d = 384), one pass of N·d² multiply-adds to fit and one to
+      rotate the corpus, d² multiply-adds per query.
 - [ ] A top-k kernel, and corpora above 262,144 rows (the head kernel's seed stage caps the row count).
 - [ ] Dispatch: on data without clear neighbours and at larger batches the two-pass kernel was slower than a plain
       matmul. Detect that from the first pass and fall back.
 
 ## 5. Across applications
 
+- [ ] Open bugs from the outside reviews: a masked id can be returned by `tpc/select.py` and
+      `tpc/indexer/search.py`; the Triton head gives wrong ids for non-contiguous weights; the suite continues after
+      a failed gate; the Modal image installs direct pins, not `requirements.lock`.
 - [ ] One kernel family instead of a head kernel reused for retrieval: screen, seed, re-score and pick are the same
       four stages everywhere.
 - [ ] Tighter bounds than plain Cauchy–Schwarz per group: smaller bound groups, rotations before quantization,

@@ -107,3 +107,220 @@ before the code was committed.
 1. Indexer on real tensors: capture queries and index keys from a model that has an indexer, at 32K and 128K
    tokens. Needs a larger cloud GPU, so it needs the user's go-ahead with a stated cost.
 2. `cloud/runpod_bootstrap.sh` is still untested.
+
+## 2026-12-28 — independent review of local and Modal evidence
+
+Rechecked the GPU tests and reconciled serving request totals and hashes. The primary replay
+(`e2e-20261228-210622-0b84a9`) supports the reported 5.6% lower median TPOT. Verification statistics
+are periodic snapshots. In the Modal verification run (`e2e-two-pass-verify-20261229-053107-35af52`),
+196 counts eligible steps, with 764 eligible rows in the saved snapshot. End-of-run verification
+coverage remains unresolved. The local smoke suite (`suite-20261228-211429-389620`) continued after
+the short-cache adversarial check failed. Gate dependent timings and persist final counters before
+claiming full coverage. No new cloud job or serving run was launched for this review.
+
+## 2026-12-28 — reviews checked, Marlin INT4 inside vLLM, held-out prompts, and a first pass below 4 bits
+
+### Review findings reproduced
+
+Two outside reviews of the first measurements were read and their main findings checked by hand.
+
+| Finding | Reproduced | State |
+|---|---|---|
+| With a mask, `tpc/select.py` can return a masked id (ids `[[0]]` instead of `[[1]]`, `n_reject = -1`, no fallback, both rules) | Yes | **Open.** No recorded number is affected: the Triton head does not use `tpc/select.py` and the synthetic indexer study passes no mask |
+| The Triton head gives wrong ids for non-contiguous weights (16 of 16 for a transposed matrix, 0 after `.contiguous()`) | Yes | **Open** |
+| The verify counters were periodic snapshots: "196" in the Modal entry above is steps (764 rows), not tokens | Yes | Fixed below: counters are final and count rows |
+| The two-pass server has less KV cache (30,208 against 31,744 tokens, 4.8%) | Yes | Now recorded for every run (`kv_cache_tokens`). The cost itself is open |
+| `common.order` always ran BF16 first when two implementations were timed | Yes | Fixed: every implementation takes every position equally often over 2n rounds |
+| The Modal image installs eight direct pins, not `requirements.lock`. The sentence in the entry above is wrong | Yes | **Open** |
+| The suite goes on after a failed gate | Yes | **Open** |
+
+### Code
+
+- `tpc/head/plugin/`: `TPC_HEAD` takes `two-pass` (or `1`), `marlin-int4` (vLLM's own Marlin GEMM over a round-to-nearest
+  INT4 copy, group 128, then argmax: approximate) and `bf16` (plain matmul and argmax: a control). An unknown value
+  stops the server. Counters are written on every fallback step and are final after a closing request; the verify
+  mode counts rows and mismatches for every head.
+- `tpc/e2e/run.py`: arms `stock`, `two-pass`, `marlin-int4`, `bf16-direct`; `--trace`; answers scored against the gold
+  answer (`tpc/e2e/score.py`), with flips and an exact sign test; KV cache size read from the server log.
+- `traces/gsm8k_heldout.jsonl`: the 1,119 GSM8K test questions that are not in the fixed trace
+  (`traces/build_heldout.py` rebuilds the 200 known requests first and refuses unless they match).
+- `tpc/bench/head_bits.py`: a work study without timing (`run`, `dims`, `energy`, `rotate`, `cascade`).
+- `python -m pytest -q`: 270 passed, 3 skipped, before the timed runs.
+
+### Latency inside vLLM on held-out prompts (`e2e-20261228-222154-96cd00`)
+
+Qwen3-4B, 128 requests of `gsm8k_heldout.jsonl`, closed loop, concurrency 8, up to 256 tokens, 3 rounds per arm in a
+rotating order, clock not locked (1,611 to 1,651 MHz).
+
+| Arm | TTFT p50 ms | TPOT p50 ms | TPOT p95 ms | Decode step ms | Tokens/s | KV cache tokens |
+|---|---|---|---|---|---|---|
+| stock | 59.0 | 17.224 | 17.414 | 16.973 | 443 | 31,744 |
+| two-pass | 55.7 | 16.253 | 16.436 | 15.992 | 470 | 30,208 |
+| marlin-int4 (approximate) | 55.7 | 16.206 | 16.365 | 15.944 | 474 | 30,208 |
+| bf16-direct (control) | 58.7 | 17.259 | 17.423 | 16.984 | 442 | 31,744 |
+
+- two-pass against stock: TPOT p50 −5.6%, decode step −5.8%, tokens/s +6.1%. The −5.6% of the first entry holds on
+  prompts that were never used during development.
+- marlin-int4 against stock: TPOT p50 −5.9%. **two-pass against marlin-int4: TPOT p50 +0.3%, decode step +0.3%
+  (slower).** In the kernel benchmark the gap was 13 to 17% (`headbench-20261228-203958-9f3284`); inside the server
+  it is 0.05 ms of a 16 ms step.
+- bf16-direct against stock: +0.2%, and the runs overlap. So the gain comes from the kernel, not from skipping the
+  sampler.
+- Every generated token came from the arm's head (two-pass: 86,617 head rows for 86,413 tokens; the difference is one
+  discarded step for each request that stopped by itself), 0 fallback steps.
+- Verify run, two-pass: 0 of 28,969 compared tokens differ from vLLM's own head.
+- Texts identical to the first stock run: stock again 254 of 384, two-pass 221, bf16-direct 228, marlin-int4 21.
+  Batches form differently from run to run, so two runs of the same arm differ too; Marlin INT4 differs far more.
+- About half the answers were cut off at 256 tokens, so the accuracy of this series (52 to 55% for all arms) says
+  nothing. The accuracy series below uses 512 tokens.
+
+### Can the first pass use fewer than 4 bits? (work study, no timing, captured Qwen3-4B states)
+
+Marlin INT4 and the two-pass first pass read almost the same number of bytes (0.201 and 0.205 GB), so the only way
+past it is a first pass that reads less. Tokens left for the next level, mean over 1,024 states:
+
+| Idea | Result | Run |
+|---|---|---|
+| Fewer bits everywhere (certified search, groups 32 / 64 / 128) | 4 bits: 3.9 / 5.8 / 10.0. 3 bits: 2,421 / 4,771 / 8,256 (p95 11,712 / 28,633 / 55,140). 2 bits: 142,738 / 145,452 / 147,077 of 151,936. **Fails** below 4 bits | `headbits-20261228-221113-fa3bdf` |
+| Score only the leading dimensions after turning the head onto its own principal axes, bound the rest | 640 / 1,280 / 1,920 of 2,560 dimensions leave 147,530 / 140,746 / 65,707. **Fails** | `headdims-20261228-221523-6026b1` |
+| Treat a few directions of the hidden state exactly | Not built: 64 fixed directions leave 49% of a state's length outside them, 512 leave 30% (fitted on half the questions, measured on the other half). **Premise fails** | `headenergy-20261228-224558-c4a0eb` |
+| Turn the axes onto the hidden states' principal directions (probe) | 3 bits, group 128: 9,006 in the original axes, 1,142 turned (p50 21, p95 3,962). 4 bits: 18.1 → 7.9. Group 32, 3 bits: 2,579 → 223 | `headrotate-20261228-225054-eee8f7` |
+| The same with a rotation that knows nothing about the data | 3 bits, group 128: 26,818. 4 bits: 185.3. **Worse than no rotation** | `headrotate-20261228-230208-de6c0e` |
+| Turned axes with an own number of bits per group (0, or 2 to 8; probe) | 2 bits on average, group 128: p50 12 but mean 20,028, and 31% of the rows leave more than 1,000. 3.5 bits on average: mean 329, p50 1 | `headrotate-20261228-225054-eee8f7` |
+| The same with a 4-bit middle level for what the coarse pass leaves (probe) | Modelled bytes **per row** against a plain 4-bit pass: 0.64× at 2 bits on average, 0.68× at 2.5, 0.77× at 3 bits everywhere (group 128). **This model is wrong for a served batch: see "Batches" below** | `headcascade-20261228-225601-156364` |
+
+The last four rows are feasibility probes: FP32, the best floor a search could have, no rounding terms, 1,024 states
+of 32 GSM8K questions with the rotation fitted on 32 other GSM8K questions. They count tokens and model bytes; they
+certify nothing and time nothing. `headrotate-20261228-225001-12e8c6` stopped on a formatting error after two rows;
+its two records equal the rerun's.
+
+### Batches: the per-row byte model was too kind (`headcascade-20261228-234216-52092a`)
+
+The coarse copy is read once for a whole batch, but the 4-bit level has to read the rows of every token that **any**
+row of the batch left. The probe now groups the 1,024 states into random batches and counts that union. One step,
+rotation matrix included, against the present head (4 bits, original axes, groups of 128: 205.4 / 215.8 / 227.6 MB
+at batch 1 / 8 / 16):
+
+| Dense rotation, groups of 128 | Batch 1 | Batch 8 | Batch 16 |
+|---|---|---|---|
+| 2 bits on average | 0.70× | **1.16×** | **1.28×** |
+| 2.5 bits on average, at least 2 per group | 0.74× | 0.89× | 0.99× |
+| 3 bits on average, at least 2 per group | 0.82× | 0.82× | 0.81× |
+| 3 bits everywhere | 0.83× | 0.85× | 0.87× |
+
+The low-bit allocations that looked best per row read more than the present head as soon as rows are batched: 31% of
+the rows leave more than 1,000 tokens, and a batch of 8 almost always holds one. What survives batching is about
+3 bits with at least 2 bits for every group: about 0.82× at every batch size. That is 169.4 / 176.2 / 184.0 MB
+against the 201 MB a Marlin INT4 head reads at any batch size.
+
+### A block-wise rotation
+
+A cheaper form of the rotation: fit it inside blocks of neighbouring dimensions, so that the matrix is block-diagonal.
+Measured:
+
+- **Time of the rotation alone**, clock pinned at 1,260 MHz (`headturn-20261228-233535-3c96aa`, GATE PASS): dense
+  20.5 / 26.7 / 27.1 µs per call at batch 1 / 8 / 16 in BF16 (25.5 / 61.4 / 61.9 in FP32); block-256 5.8 / 6.9 /
+  7.1 µs; block-128 3.9 / 4.7 / 4.8 µs. Unpinned (`headturn-20261228-233258-32f558`, 1,489 to 2,355 MHz): dense 14.0
+  to 16.5 µs, block-128 2.2 to 2.7 µs. For scale: the two-pass head takes 435.7 / 484.9 / 534.3 µs and Marlin INT4
+  386.7 / 413.0 / 471.1 µs at batch 1 / 8 / 16 (`headbench-20261228-203958-9f3284`, 1,100 to 1,356 MHz).
+- **Pruning, two levels, groups of 32, 3 bits everywhere** (tokens left, mean): original axes 2,579; random
+  rotation inside blocks of 128: 3,871; block-64 1,168; block-128 851; block-256 605; dense 223
+  (`headrotate-20261228-232422-df3b7e`, `headrotate-20261228-225054-eee8f7`). At 2.5 bits on average block-128 leaves
+  21,377 against 5,279 for the dense rotation: the low-bit settings lose most of their gain in blocks.
+- **Bytes of one step, three levels, "3 bits on average, at least 2 per group"**, against the present head at batch
+  1 / 8 / 16: block-128 with groups of 64: 0.81× / 0.82× / 0.83×; block-256 with groups of 64: 0.81× / 0.81× /
+  0.81×; block-512 with groups of 128: 0.78× / 0.80× / 0.81×; dense with groups of 128: 0.82× / 0.82× / 0.81×
+  (`headcascade-20261228-234829-103849`, `headcascade-20261228-234216-52092a`). With groups of 32 the blocks carry
+  more metadata: block-128 0.90× / 0.88× / 0.86× (`headcascade-20261228-234548-fb90ab`).
+
+What it means for the block-wise form:
+
+- The extra arithmetic is not the problem. A dense rotation costs 20 to 27 µs next to a head of 436 to 534 µs, and
+  blocks bring that to 4 to 5 µs.
+- In the setting that survives batching, a block-wise rotation reads as few bytes as the dense one, so if this is
+  ever built, blocks are the right form.
+- The prize is small. About 18% fewer bytes than the present head; against Marlin INT4's 201 MB the block-128 step
+  (166.7 / 177.1 / 188.7 MB) is 17% / 12% / 6% lower at batch 1 / 8 / 16. Rounding terms, which the probe leaves
+  out, can only widen the bounds.
+- A certificate for it must not bound a whole block as (length of x in the block) × (length of the residual in the
+  block): that throws away what unequal bits inside the block buy. The bound has to be taken over the groups inside
+  the block in the turned axes, which needs the residual carried through the inverse transpose of the stored matrix,
+  and a term for the rounding of the turned x.
+- **Decision: no GPU kernel for this on the Qwen3-4B head.** The probes stay in `tpc/bench/head_bits.py`.
+- `headcascade-20261228-233901-98730a` was started with unedited code by mistake and stopped; its records repeat
+  earlier rows in the per-row model.
+
+### Accuracy on held-out prompts (`e2e-20261228-224151-2df282`)
+
+Qwen3-4B, all 1,119 questions of `gsm8k_heldout.jsonl`, concurrency 8, up to 512 tokens. Two stock runs give the
+run-to-run noise; the two-pass and Marlin INT4 runs are verify runs (the arm's head produces the tokens, vLLM's own
+head is computed alongside and compared). CPU jobs ran next to this series, so **its timings are not latency
+evidence**.
+
+| Run | Correct | Only stock run 1 wrong / only this run wrong | Sign test | Tokens that differ from vLLM's own head |
+|---|---|---|---|---|
+| stock, run 1 | 1,026 of 1,119 (91.7%) | | | |
+| stock, run 2 | 1,025 (91.6%) | 10 / 11 | p = 1.00 | |
+| two-pass | 1,025 (91.6%) | 8 / 9 | p = 1.00 | 4 of 292,727 (0.0014%) |
+| marlin-int4 | 1,006 (89.9%) | 14 / 34 | p = 0.01 | 4,646 of 292,723 (1.59%) |
+
+- **Marlin INT4 costs accuracy here**: 20 fewer correct answers, 1.8 points, and one token in 63 changed. The
+  two-pass head is inside the noise of two stock runs. With the latency series above (within 0.3% of each other),
+  the two heads are equally fast inside vLLM and only one of them keeps the answers.
+- Limits: one run per head, one dataset, one model. The Marlin arm is a round-to-nearest INT4 copy without
+  calibration; a calibrated INT4 head may lose less.
+- **The two-pass head is not token-identical to vLLM's own head: 4 of 292,727 tokens differ.** The command exited
+  with code 1 for that reason (its check expects 0). The four cases were scored again on the CPU
+  (`e2ereplay-20261228-235745-1550d6`, GATE PASS): the two-pass head returned the pinned native scorer's token in 4 of
+  4. In each case one of the two candidates has a score within 0.00004 of a BF16 rounding midpoint (32.125038,
+  41.875011, 42.375156, 36.125019 before rounding) and vLLM's matmul rounds it down where the pinned scorer rounds
+  it up. In FP64 the two-pass token has the higher score in 3 cases and vLLM's token in 1. So "exact" means what
+  `docs/METHOD.md` says, the same ids as the pinned scorer, and never "the same tokens as vLLM". The earlier verify
+  runs showed 0 differences only because they were too short to meet such a case (0 of 28,969, 0 of 14,202).
+- Every generated token was compared. The row counts follow one rule in all 12 runs of the day: one row per
+  generated token plus one discarded step for each request that produced its end token before the token limit
+  (`tpc/e2e/run.py` now records `stops_at_limit` and checks this).
+- `e2e-20261228-235330-9b5f50` (64 requests of the fixed trace, 2 rounds, stock and two-pass) was started by
+  mistake: a new `replay` sub-command fell through to `run`. Nothing else ran at the time and its checks passed:
+  TPOT p50 17.090 → 16.109 ms (−5.7%), every token from the two-pass head, 0 fallback steps.
+- `python -m pytest -q`: 275 passed, 3 skipped, after the runs.
+
+### What it means
+
+- Inside vLLM the two-pass head and Marlin INT4 are equally fast (TPOT within 0.3%), and on 1,119 held-out questions
+  only Marlin INT4 loses answers. The kernel benchmark, where Marlin is 13 to 17% faster, does not show in serving.
+- Fewer bits alone and skipped dimensions alone do not work on this head, and a random rotation hurts: it spreads
+  the energy evenly, and the group-wise bound is loosest when every group looks alike.
+- A rotation fitted to the hidden states, with unequal bits and a 4-bit middle level, reads about 18% fewer modelled
+  bytes than the present head once batches are counted, dense or block-wise. That is not enough to build a kernel
+  for: the two-pass head costs about 0.5 ms of a 16 ms step (0.44 to 0.53 ms per call in
+  `headbench-20261228-203958-9f3284`), so 18% of it is about 0.1 ms, or 0.6% of TPOT, before the new stages cost
+  anything.
+- The idea may matter where the scan is most of the work: retrieval over a large corpus and the indexer at long
+  context. Both need real captured data first, and nothing here says the gain carries over.
+- Rotating before quantizing and unequal bit budgets are prior art (`docs/PRIOR_ART.md`, new section). No claim.
+
+### Next
+
+1. Fix the open review findings: the mask in `tpc/select.py` and `tpc/indexer/search.py`, a contiguity check in
+   `tpc/head/kernel.py`, a suite that stops at a failed gate, the Modal image, and the wording in the README and in
+   the first two entries of this file ("0 of 196 tokens", "all 1,796 steps", "builds from `requirements.lock`").
+2. Put the held-out results in the README: the accuracy table, and that 4 of 292,727 tokens differ from vLLM's head.
+3. Decide what the verify check of `tpc.e2e.run` should demand now that 0 mismatches against vLLM is known not to
+   hold: a GATE on the replay against the pinned scorer would be the faithful one. That changes a gate, so it is the
+   user's call.
+4. Try the fitted rotation on real embeddings (retrieval) before anything else is built on it.
+5. Indexer on real tensors at 32K and 128K tokens: needs a larger cloud GPU and the user's go-ahead with a cost.
+
+## 2026-12-29 — README brought up to date, backlog
+
+No new measurement. The README now carries the held-out latency and accuracy tables
+(`e2e-20261228-222154-96cd00`, `e2e-20261228-224151-2df282`), the finding that 4 of 292,727 tokens differ from
+vLLM's own head while all 4 equal the pinned scorer (`e2ereplay-20261228-235745-1550d6`), the study of a first pass
+below 4 bits, and the open bugs. Its earlier wording "0 different tokens in 1,796 verified steps" and "0 of 196
+tokens differ" was corrected: those counters were periodic snapshots that counted steps. The sentence in the first
+entry of this file that the Modal image builds from `requirements.lock` is wrong (it installs direct pins); the
+entry is left as written.
+
+`docs/ROADMAP.md`: the fitted rotation for retrieval is in the backlog with its stopping order; the open review
+bugs and the decision on the verify check are listed. No bug was fixed in this session.
