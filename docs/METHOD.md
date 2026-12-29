@@ -273,4 +273,44 @@ FP32 and BF16 data and for bit plans from "nothing stored" to 8 bits; on queries
 vectors; at input scales from 2⁻⁶⁰ to 2⁶⁰. The search equals the full scan for k = 1, 5, N and above N, with ties
 and non-finite queries. Removing the copy-error term or the residual term is caught.
 
-This is a PyTorch reference that counts work. It has no kernel, so it supports no claim about time.
+`tpc/rotated.py` is a PyTorch reference that counts work. It supports no claim about time. The kernel below does.
+
+### The turned kernel
+
+`tpc/head/turned.py` is the top-1 kernel of `tpc/head/kernel.py` with the first pass in turned axes. It stores 4 bits
+for the first `stored` groups of 128 turned dimensions and nothing for the other groups, so the first pass reads
+`stored / G` of the codes. Only the preparation of the query is new code. The screen, the seed, the rescore and the
+pick are the kernels of `tpc/head/kernel.py`, called unchanged, and the native scorer is the rescore kernel on the
+original `x` and `w`. "Exact" therefore means: the same id as `TwoPassHead(w)(x, prune=False)`.
+
+`V` is any finite K × K FP32 matrix. `u = w V` is defined as the FP64 numbers computed at build time. `Q` is the 4-bit
+copy of `u` in the stored groups and zero in the others. `z = Vᵀx` in real arithmetic, `z̃` is what the FP32 matrix
+product returns for it, and `z16` is the FP16 copy of `z̃` that the screen reads. In real arithmetic
+
+```
+x · w  =  z16 · Q  +  z16 · (u − Q)  +  (z − z16) · u  +  x · (w − V u)
+```
+
+| Term | Bound | Why |
+|---|---|---|
+| computed screen − `z16 · Q` | `Σ_stored ROUND · scale_g · ‖z16_g‖ + SLACK · ‖z16‖ · ‖Q‖` | The screen is the same code as before, applied to `z16` and `Q`: `ROUND` per group as derived in `kernel.py`, and the FP32 sum of at most 32 group terms, which `SLACK = 3 K · 2⁻²⁴` covers |
+| `z16 · (u − Q)` | `Σ_stored ‖z16_g‖ · ‖u_g − Q_g‖ + Σ_unread ‖z16_g‖ · ‖u_g‖` | Cauchy–Schwarz per group. In an unread group `Q_g = 0`, so the whole group is the error |
+| `(z − z16) · u` | `(‖z − z̃‖ + ‖z̃ − z16‖) · ‖u‖` | `‖z̃ − z16‖` is computed per query. For `‖z − z̃‖`: an FP32 dot product of K terms, summed in any order, with or without fused multiply-add, is within `K u / (1 − K u) · Σ|x_i V_ij|` of the real one, `u = 2⁻²⁴`; `1.01 · K · 2⁻²⁴` covers that for K ≤ 4,096, and `K · 2⁻¹⁴⁹` covers products that underflow. The sum `|x|ᵀ|V|` is itself computed in FP32 and can be `K u` short, hence a factor 1.001 |
+| `x · (w − V u)` | `‖x‖ · ‖w − V u‖` | The residual per row, in FP64 with the rounding of computing it added, as in the table above |
+| native − `x · w` | `SLACK · ‖x‖ · ‖w‖` | The FP32 sum of the exact score, as in `kernel.py` |
+
+The kernel's bound is a dot product of 32 numbers per query with 32 `uint8` numbers per row. The G group columns
+carry the first two rows of the table. Three more columns carry `SLACK ‖x‖ × ‖w‖`,
+`(‖z − z̃‖ + ‖z̃ − z16‖ + SLACK ‖z16‖) × (‖u‖ + ‖u − Q‖)` and `‖x‖ × ‖w − V u‖`. The factor `‖u‖ + ‖u − Q‖` is at
+least `‖u‖` and at least `‖Q‖`, so one column serves both uses. The seed kernel reads the `‖w‖` column for its floor,
+as before. Per-group norms are rounded up by 1.0001, norms over all K dimensions by 1.001 or 1.01, the `uint8`
+values are rounded up, and `BOUND_UP` covers the TF32 dot of the 32 columns, as in `kernel.py`. The FP32 product
+must not run in TF32: the kernel refuses to run with `torch.backends.cuda.matmul.allow_tf32` set.
+
+**Tests** (`tests/test_turned.py`). On the CPU: the packed bound encloses the native score for fitted axes, fitted
+axes with the dimensions inside each group mixed, the identity, the zero matrix, a random matrix that is not a
+rotation and a matrix scaled by 300; for 1, 2 and 3 stored groups; at input scales 2⁻³⁰, 1 and 2²⁰; and for queries
+aimed along the copy's own error and into the unread groups. Removing the column of the unread groups, of a stored
+group, or of the residual is caught. On a GPU: the kernel returns the id of the full rescore for all of those
+matrices at batch sizes 1 to 17, exact duplicates go to the lower id, and a kernel whose error columns are zeroed
+returns wrong ids.
