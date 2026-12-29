@@ -1,0 +1,2 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Qwen/Qwen3-4B, 64 questions of gsm8k_200.jsonl, greedy, up to 256 new tokens: (14420, 2560) states, head (151936, 2560) torch.bfloat16; unpadded argmax equals the generated token at 99.67% of positions

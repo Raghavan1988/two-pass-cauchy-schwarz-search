@@ -1,0 +1,38 @@
+turned-20261229-220503-52cd23: 262144 rows x 768 BF16, 6 groups of 128; axes fitted on 2428 queries, 1024 other queries searched. sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens
+reference: the full rescore. The BF16 matmul's argmax differs from it on 0 of 1024 queries (a number, not a gate)
+first pass   stored mixed  MB read  ratio   batch 1: gate, blocks mean / p95 / max   batch 16: gate, blocks mean / p95 / max
+two-pass          6          112.2   1.00    PASS       7.0 /      23 /     249    PASS       7.0 /      23 /     249
+turned-1          1    no     25.7   0.23    PASS    1892.4 /   13697 /   16384    PASS    1892.4 /   13697 /   16384
+turned-2          2    no     43.0   0.38    PASS      72.6 /     181 /    7066    PASS      72.6 /     181 /    7066
+turned-3          3    no     60.3   0.54    PASS      19.0 /      62 /    1465    PASS      19.0 /      62 /    1465
+turned-4          4    no     77.6   0.69    PASS      12.5 /      42 /     860    PASS      12.5 /      42 /     860
+turned-1e         1   yes     25.7   0.23    PASS    1731.9 /   13581 /   16384    PASS    1731.9 /   13581 /   16384
+turned-2e         2   yes     43.0   0.38    PASS      50.9 /     125 /    5537    PASS      50.9 /     125 /    5537
+turned-3e         3   yes     60.3   0.54    PASS      12.8 /      45 /     651    PASS      12.8 /      45 /     651
+turned-4e         4   yes     77.6   0.69    PASS       8.6 /      30 /     351    PASS       8.6 /      30 /     351
+
+turned-20261229-220503-52cd23  NVIDIA L40S  262144 rows x 768  captured embeddings; median of the rounds, microseconds per call
+batch 1: first pass         us  vs BF16 matmul  vs two-pass, 4 bits  bytes read  blocks re-scored
+          bf16            593.3           1.00x                0.23x
+          two-pass        137.1           4.33x                1.00x       1.00x               7.0
+          turned-1         84.0           7.06x                1.63x       0.23x            1892.4
+          turned-2         59.7           9.93x                2.29x       0.38x              72.6
+          turned-3         66.4           8.93x                2.06x       0.54x              19.0
+          turned-4         75.9           7.82x                1.81x       0.69x              12.5
+          turned-1e        75.4           7.87x                1.82x       0.23x            1731.9
+          turned-2e        56.5          10.50x                2.43x       0.38x              50.9
+          turned-3e        66.9           8.87x                2.05x       0.54x              12.8
+          turned-4e        75.9           7.81x                1.81x       0.69x               8.6
+batch 16: first pass         us  vs BF16 matmul  vs two-pass, 4 bits  bytes read  blocks re-scored
+          bf16            630.2           1.00x                0.25x
+          two-pass        156.2           4.04x                1.00x       1.00x               7.0
+          turned-1        770.7           0.82x                0.20x       0.23x            1892.4
+          turned-2        122.1           5.16x                1.28x       0.38x              72.6
+          turned-3         96.9           6.50x                1.61x       0.54x              19.0
+          turned-4        110.7           5.69x                1.41x       0.69x              12.5
+          turned-1e       750.4           0.84x                0.21x       0.23x            1731.9
+          turned-2e       102.6           6.14x                1.52x       0.38x              50.9
+          turned-3e        93.3           6.76x                1.67x       0.54x              12.8
+          turned-4e       106.6           5.91x                1.46x       0.69x               8.6
+gate: every timed setting returned the id of the full rescore on every searched query
+GATE PASS

@@ -1,0 +1,1 @@
+{"head": "two-pass", "two_pass_steps": 5078, "two_pass_rows": 156954, "fallback_steps": 10, "verify": true, "verify_rows": 156954, "verify_mismatches": 5, "spec_steps": 5073, "spec_rows": 156948, "spec_struct_mismatches": 0, "draft_head": true, "draft_traced_calls": 699, "draft_fallback_calls": 180, "draft_verify_rows": 123009, "draft_verify_mismatches": 0}

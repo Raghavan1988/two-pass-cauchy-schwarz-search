@@ -1,0 +1,7 @@
+{
+ "tests": {
+  "exit_code": 1,
+  "seconds": 13.2,
+  "command": "python -m pytest -q -p no:cacheprovider tests/test_turned.py tests/test_head.py tests/test_gpu.py"
+ }
+}

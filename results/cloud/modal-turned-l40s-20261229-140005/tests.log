@@ -1,0 +1,34 @@
+...................FF..........................................          [100%]
+=================================== FAILURES ===================================
+_ test_a_bound_without_one_of_its_terms_is_caught[the unread groups-fitted-1-1] _
+
+name = 'the unread groups', v = 'fitted', stored = 1, column = 1
+
+    @pytest.mark.parametrize("name,v,stored,column", [("the unread groups", "fitted", 1, 1), ("the stored group", "fitted", 1, 0),
+                                                     ("the residual w - V u", "zeros", 1, 3 + 2)])
+    def test_a_bound_without_one_of_its_terms_is_caught(name, v, stored, column):
+        w, x, fit = data(seed=4, spread=0.3)
+        worst, _ = gap(w, VS[v](fit, w.shape[1]), stored, x, drop=column)
+>       assert worst > 0, name
+E       AssertionError: the unread groups
+E       assert -7.772187149926893 > 0
+
+tests/test_turned.py:80: AssertionError
+_ test_a_bound_without_one_of_its_terms_is_caught[the stored group-fitted-1-0] _
+
+name = 'the stored group', v = 'fitted', stored = 1, column = 0
+
+    @pytest.mark.parametrize("name,v,stored,column", [("the unread groups", "fitted", 1, 1), ("the stored group", "fitted", 1, 0),
+                                                     ("the residual w - V u", "zeros", 1, 3 + 2)])
+    def test_a_bound_without_one_of_its_terms_is_caught(name, v, stored, column):
+        w, x, fit = data(seed=4, spread=0.3)
+        worst, _ = gap(w, VS[v](fit, w.shape[1]), stored, x, drop=column)
+>       assert worst > 0, name
+E       AssertionError: the stored group
+E       assert -22.413766684970554 > 0
+
+tests/test_turned.py:80: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_turned.py::test_a_bound_without_one_of_its_terms_is_caught[the unread groups-fitted-1-1]
+FAILED tests/test_turned.py::test_a_bound_without_one_of_its_terms_is_caught[the stored group-fitted-1-0]
+2 failed, 61 passed in 12.12s

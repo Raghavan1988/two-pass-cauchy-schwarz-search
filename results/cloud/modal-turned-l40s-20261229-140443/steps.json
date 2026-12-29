@@ -1,0 +1,17 @@
+{
+ "tests": {
+  "exit_code": 0,
+  "seconds": 13.0,
+  "command": "python -m pytest -q -p no:cacheprovider tests/test_turned.py tests/test_head.py tests/test_gpu.py"
+ },
+ "turned_262144": {
+  "exit_code": 0,
+  "seconds": 257.6,
+  "command": "python -m tpc.bench.turned run --cache /work/emb_beir_nq_1048576/states.pt --rows 262144 --block-n 64 --stored 1,2,3,4"
+ },
+ "turned_1048576": {
+  "exit_code": 0,
+  "seconds": 284.7,
+  "command": "python -m tpc.bench.turned run --cache /work/emb_beir_nq_1048576/states.pt --block-n 256 --stored 1,2,3,4"
+ }
+}
