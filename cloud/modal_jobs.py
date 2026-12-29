@@ -1,0 +1,185 @@
+"""
+cloud/modal_jobs.py — PURPOSE
+=============================
+Single studies on a Modal GPU that are too large or too slow for the laptop. Every one of them costs real money: each run needs
+the user's go-ahead with its expected cost (AGENTS.md, rule 14).
+
+    modal run cloud/modal_jobs.py::retrieval [--rows 1048576] [--gpu L40S] [--minutes 100]
+        Embeds a public retrieval set on the GPU, then runs the retrieval work study, the top-1 kernel timing and the certified
+        turned-axes study on it. Data: CAPTURED embeddings of a public set, made and kept on Modal, never uploaded from here.
+
+Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/, results/ or private notes.
+Brought back: results/cloud/<name>/ with the result records and logs. Embeddings stay in the Modal Volume `tpc-work`.
+The image and its check against requirements.lock are those of cloud/modal_app.py.
+
+A job must outlive its client: on 2026-12-29 the laptop crashed and took a run with it. So start a job with `modal run --detach`,
+and every job also writes what it returns to the Volume (`results/<name>.json`). If the client is gone when the job ends:
+
+    modal run cloud/modal_jobs.py::fetch --name <name>      # the name is printed at the start; `modal volume ls tpc-work results`
+"""
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+import time
+
+import modal
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+REMOTE = "/root/repo"
+SKIP = ["**/__pycache__/**", "**/*.pyc"]
+OURS = ("modal",)
+
+
+def locked() -> list[str]:
+    for path in (ROOT / "requirements.lock", pathlib.Path(REMOTE, "requirements.lock")):
+        if path.exists():
+            pins = [x.strip() for x in path.read_text().splitlines() if x.strip() and not x.startswith("#")]
+            return [x for x in pins if x.split("==")[0] not in OURS]
+    raise FileNotFoundError("requirements.lock")
+
+
+def differences(pins: list[str]) -> list[str]:
+    from importlib import metadata
+
+    out = []
+    for pin in pins:
+        name, want = pin.split("==")
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = "missing"
+        if have != want:
+            out.append(f"{name}: locked {want}, installed {have}")
+    return out
+
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("build-essential", "git")
+    .uv_pip_install(*locked())
+    .uv_pip_install("pyarrow")                                         # only to read public parquet files; the lock is checked afterwards
+    .env({"HF_HOME": "/hf", "TPC_PLATFORM": "modal", "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"})
+    .add_local_dir(ROOT / "tpc", f"{REMOTE}/tpc", ignore=SKIP)
+    .add_local_dir(ROOT / "tests", f"{REMOTE}/tests", ignore=SKIP)
+    .add_local_dir(ROOT / "traces", f"{REMOTE}/traces")
+    .add_local_file(ROOT / "pyproject.toml", f"{REMOTE}/pyproject.toml")
+    .add_local_file(ROOT / "requirements.lock", f"{REMOTE}/requirements.lock")
+)
+app = modal.App("tpc-jobs", image=image)
+hf_cache = modal.Volume.from_name("tpc-hf-cache", create_if_missing=True)
+work = modal.Volume.from_name("tpc-work", create_if_missing=True)
+VOLUMES = {"/hf": hf_cache, "/work": work}
+
+
+def ready() -> str | None:
+    """None when the container matches requirements.lock and torch sees the GPU, otherwise what is wrong."""
+    probe = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
+    print("GPU:", probe.stdout.strip() or probe.stderr.strip(), flush=True)
+    pins = locked()
+    wrong = differences(pins)
+    print(f"environment: {len(pins) - len(wrong)} of {len(pins)} packages of requirements.lock are installed at the locked version", flush=True)
+    if wrong:
+        return "the image does not match requirements.lock: " + "; ".join(wrong[:20])
+    import torch
+
+    return None if torch.cuda.is_available() else f"torch {torch.__version__} cannot use this GPU"
+
+
+def step(name: str, args: list[str], env: dict, log: dict) -> int:
+    """One `python -m ...` in the repo, its output shown and kept."""
+    print(f"\n=== {name}: python -m {' '.join(args)}", flush=True)
+    t0 = time.time()
+    p = subprocess.Popen([sys.executable, "-m", *args], cwd=REMOTE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    text = []
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        text.append(line)
+    code = p.wait()
+    log[name] = {"exit_code": code, "seconds": round(time.time() - t0, 1), "command": "python -m " + " ".join(args)}
+    log.setdefault("_text", {})[name + ".log"] = "".join(text)[-(2 << 20):]
+    return code
+
+
+def collect(log: dict) -> dict:
+    import json
+
+    out = pathlib.Path(REMOTE, "results")
+    keep = [p for p in out.rglob("*") if p.is_file() and p.suffix in (".jsonl", ".json") and p.stat().st_size < 8 << 20] if out.exists() else []
+    text = log.pop("_text", {})
+    return {"files": {**{str(p.relative_to(out)): p.read_text(errors="replace") for p in keep}, **text, "steps.json": json.dumps(log, indent=1)},
+            "exit_code": int(any(v["exit_code"] for v in log.values()))}
+
+
+def keep(res: dict, name: str) -> dict:
+    """The result goes to the Volume as well as back to the caller, so it survives a client that has disappeared."""
+    import json
+
+    path = pathlib.Path("/work/results", f"{name}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(res))
+    work.commit()
+    return res
+
+
+@app.function(gpu="L40S", timeout=100 * 60, cpu=8, memory=65536, volumes=VOLUMES, max_containers=1)
+def retrieval_job(rows: int, git_sha: str, name: str) -> dict:
+    import os
+
+    bad = ready()
+    if bad:
+        return keep({"exit_code": 3, "error": bad, "files": {}}, name)
+    env = {**os.environ, "TPC_GIT_SHA": git_sha, "TPC_RESULTS": f"{REMOTE}/results"}
+    emb, log = f"/work/emb_beir_nq_{rows}", {}
+    if not pathlib.Path(emb, "meta.json").exists():
+        if step("embed", ["tpc.bench.embed_beir", "--out", emb, "--rows", str(rows)], env, log):
+            return keep({**collect(log), "error": "embedding failed"}, name)
+        work.commit()
+        hf_cache.commit()
+    log.setdefault("_text", {})["embed_meta.json"] = pathlib.Path(emb, "meta.json").read_text()
+    c, q = f"{emb}/corpus.pt", f"{emb}/queries.pt"
+    # gate first in each step: every one compares with its native scan before it reports work or time
+    step("work", ["tpc.bench.retrieval", "run", "--corpus", c, "--queries", q, "--bits", "3,4", "--k", "1,10,100", "--work-queries", "256", "--no-kernel"], env, log)
+    step("kernel_524288", ["tpc.bench.retrieval", "run", "--corpus", c, "--queries", q, "--bits", "4", "--k", "1", "--work-queries", "8",
+                           "--block-n", "128", "--kernel-m", "1,16"], env, log)
+    step("kernel_1048576", ["tpc.bench.retrieval", "run", "--corpus", c, "--queries", q, "--bits", "4", "--k", "1", "--work-queries", "8",
+                            "--block-n", "256", "--kernel-m", "1,16"], env, log)
+    step("rotation", ["tpc.bench.rotation", "run", "--cache", f"{emb}/states.pt", "--rows", "512", "--groups", "64", "--avg", "2,3",
+                      "--device", "cuda", "--threads", "8"], env, log)
+    return keep(collect(log), name)
+
+
+def bring_back(res: dict, name: str, t0: float, gpu: str) -> None:
+    dest = ROOT / "results" / "cloud" / name
+    for file, text in res["files"].items():
+        path = dest / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    print(f"\n{len(res['files'])} files in {dest.relative_to(ROOT)}; {time.time() - t0:.0f} s on the client's clock, GPU {gpu}")
+    if res.get("error"):
+        print("ERROR:", res["error"])
+    if res["exit_code"]:
+        raise SystemExit(f"a step failed (exit code {res['exit_code']}): read steps.json")
+
+
+def sha() -> str:
+    s = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+    return s + ("-dirty" if dirty else "")
+
+
+@app.local_entrypoint()
+def retrieval(rows: int = 1048576, gpu: str = "L40S", minutes: int = 100):
+    t0, name = time.time(), time.strftime(f"modal-retrieval-{gpu.lower()}-%Y%m%d-%H%M%S")
+    print(f"job {name}: if this client disappears, fetch the result with `modal run cloud/modal_jobs.py::fetch --name {name}`", flush=True)
+    res = retrieval_job.with_options(gpu=gpu, timeout=minutes * 60).remote(rows, sha(), name)
+    bring_back(res, name, t0, gpu)
+
+
+@app.local_entrypoint()
+def fetch(name: str):
+    """Bring back the stored result of a job whose client was gone when it ended. Reads the Volume from here: no container, no GPU."""
+    import json
+
+    bring_back(json.loads(b"".join(work.read_file(f"results/{name}.json"))), name, time.time(), "as stored (the time is that of the fetch)")

@@ -59,14 +59,14 @@ def work(corpus, q, bits: int, ks: list[int]) -> tuple[list[dict], int]:
     return out, bad
 
 
-def kernel(corpus, q, ms: list[int], rounds: int, seconds: float) -> tuple[list[dict], int]:
+def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int = 64) -> tuple[list[dict], int]:
     import torch
 
-    from tpc.head.kernel import TwoPassHead
+    from tpc.head.kernel import SEED_BLOCK, TwoPassHead
 
-    w = corpus[: min(len(corpus), KERNEL_ROWS) // 64 * 64].to(torch.bfloat16).contiguous()
+    w = corpus[: min(len(corpus), SEED_BLOCK * block_n) // block_n * block_n].to(torch.bfloat16).contiguous()
     x = q.to(torch.bfloat16)
-    head = TwoPassHead(w, max_m=max(ms))
+    head = TwoPassHead(w, max_m=max(ms), block_n=block_n)
     fns = {"bf16": lambda v: torch.nn.functional.linear(v, w).float().argmax(-1), "two-pass": head}
     out, bad = [], 0
     for m in ms:
@@ -81,7 +81,7 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float) -> tuple[list[
                     drive(graphs[impl], len(xs), 1.0)
                     calls, t0, t1 = drive(graphs[impl], len(xs), seconds)
                 out.append({"record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6, "kernel_rows": len(w),
-                            "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // 16, **mon.summary(t0, t1)})
+                            "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // 16, "block_n": block_n, **mon.summary(t0, t1)})
         del graphs
     return out, bad
 
@@ -102,12 +102,12 @@ def run(a) -> int:
         for data, closeness, corpus, q in sets:
             tag = {**common, "data": data, "closeness": closeness, "n": len(corpus), "d": corpus.shape[1]}
             for bits in map(int, a.bits.split(",")):
-                recs, b = work(corpus, q, bits, [int(k) for k in a.k.split(",")])
+                recs, b = work(corpus, q[:a.work_queries] if a.work_queries else q, bits, [int(k) for k in a.k.split(",")])
                 bad += b
                 for r in recs:
                     append(OUT, {**tag, **r})
             if corpus.shape[1] % 128 == 0 and not a.no_kernel:
-                recs, b = kernel(corpus, q, [int(m) for m in a.kernel_m.split(",")], a.rounds, a.seconds)
+                recs, b = kernel(corpus, q, [int(m) for m in a.kernel_m.split(",")], a.rounds, a.seconds, a.block_n)
                 bad += b
                 for r in recs:
                     append(OUT, {**tag, **r})
@@ -157,6 +157,8 @@ def main() -> None:
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--seconds", type=float, default=3.0)
     p.add_argument("--no-kernel", action="store_true")
+    p.add_argument("--block-n", type=int, default=64, help="rows per tile of the kernel's seed stage: it holds up to 4096 x this many rows")
+    p.add_argument("--work-queries", type=int, default=0, help="work study on the first this many queries only (0 = all)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-id")
     a = p.parse_args()
