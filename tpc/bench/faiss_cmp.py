@@ -1,0 +1,257 @@
+"""
+tpc/bench/faiss_cmp.py — PURPOSE
+================================
+Two questions a reader of the retrieval numbers asks first, answered on one GPU in one run:
+
+  1. Whose answer? The kernels here are exact against the pinned scorer of tpc/arith.py on a BF16 copy of the embeddings: the
+     score is rounded to BF16 and the lower id wins a tie. FAISS's flat index scans the embeddings as they were stored, in FP32.
+     These are different answers. This run counts, per query, how often the pinned scorer's id is NOT the true nearest passage:
+       truth, stored     FP64 scan of the embeddings as stored (what a FAISS user has), lowest id on an exact tie
+       truth, BF16 copy  FP64 scan of the BF16 copies (isolates the rounding of the score from the rounding of the data)
+     An id can differ from the truth's without being worse: a corpus with duplicate passages has exact ties, and FAISS does not
+     promise the lowest id. So the count that matters is "below the best": the returned passage's true score (FP64, stored
+     embeddings) is lower than the best one by more than 1e-12 of it. Where that happens the loss is reported. Numbers, not a gate.
+  2. Is it faster than FAISS's exact GPU search (GpuIndexFlatIP with FP32 and with FP16 storage)? Every implementation is timed
+     as a BLOCKING call, host memory in and host memory out, because FAISS cannot be replayed inside a CUDA graph:
+       FAISS                 index.search(queries, 1) on numpy arrays
+       this package, torch   copy the queries into a GPU buffer, replay a CUDA graph captured once per batch size, copy ids back
+     Rounds rotate the order. The CUDA-graph times of tpc.bench.turned exclude the copies and are lower.
+
+The gate: the two-pass and turned kernels return the pinned scorer's id on every searched query through this same blocking
+path. A kernel whose gate fails is not timed. FAISS runs in its own process and environment: see tpc/bench/faiss_child.py.
+
+    python -m tpc.bench.faiss_cmp run --cache <states.pt> [--rows 0] [--block-n 256] [--stored 2,3] [--fit queries|corpus] [--m 1,16]
+                                      [--rounds 3] [--seconds 3] [--faiss-python .venv-faiss/bin/python] [--tmp cache/faiss_tmp]
+    python -m tpc.bench.faiss_cmp report [--run <id>]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import time
+from pathlib import Path
+from statistics import median
+
+from tpc.bench.common import RESULTS, Monitor, append, environment, gpu_lock, graph_of, order, run_id
+
+OUT = RESULTS / "faiss_bench.jsonl"
+FAISS = ("faiss-fp32", "faiss-fp16")
+
+
+def truth(xq, rows, chunk: int = 32768):
+    """FP64 scan: (id, score) of the highest inner product per query, the lowest id on an exact tie. `rows` may stay on the CPU."""
+    import torch
+
+    xq = xq.double().cuda()
+    best = torch.full((len(xq),), -float("inf"), dtype=torch.float64, device="cuda")
+    arg = torch.zeros(len(xq), dtype=torch.int64, device="cuda")
+    for i in range(0, len(rows), chunk):
+        s = xq @ rows[i:i + chunk].cuda().double().T
+        v = s.max(1).values
+        j = torch.where(s == v[:, None], torch.arange(s.shape[1], device="cuda"), s.shape[1]).min(1).values
+        up = v > best
+        best[up], arg[up] = v[up], j[up] + i
+    return arg, best
+
+
+def run(a) -> int:
+    import numpy as np
+    import torch
+
+    from tpc.head.kernel import GROUP, SEED_BLOCK, TwoPassHead
+    from tpc.head.turned import TurnedHead, axes
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    rid, ms, tmp = run_id("faiss"), [int(m) for m in a.m.split(",")], Path(a.tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    with gpu_lock(), torch.inference_mode():
+        d = torch.load(a.cache, map_location="cpu")
+        h, seq = d["h"], d["seq"].long()
+        cut = int(seq.unique().median())
+        n = min(len(d["w"]) if not a.rows else a.rows, SEED_BLOCK * a.block_n) // a.block_n * a.block_n
+        w0, x0, fit = d["w"][:n], h[seq > cut], h[seq <= cut].cuda()
+        k = w0.shape[1]
+        w, xc = w0.to(torch.bfloat16).cuda().contiguous(), x0.to(torch.bfloat16).contiguous()
+        x = xc.cuda()
+        common = {"run_id": rid, "kind": "faiss_bench", "data": "captured", "states": d["src"], "stored_dtype": str(w0.dtype).replace("torch.", ""),
+                  "fit_rows": len(fit), "searched": len(x), "n": n, "k": k, "block_n": a.block_n, "timing": "blocking call, host memory in and out", "turned_fit": a.fit, **environment()}
+        print(f"{rid}: {n} rows x {k}, stored as {common['stored_dtype']}; {len(x)} queries searched. {d['src']}")
+
+        # ---- whose answer ----
+        plain = TwoPassHead(w, max_m=max(ms), block_n=a.block_n)
+        want = torch.cat([plain(x[i:i + max(ms)].contiguous(), prune=False).long().clone() for i in range(0, len(x), max(ms))])
+        t_stored, s_stored = truth(x0, w0)
+        t_copy, _ = truth(xc, w)
+        def below(found):
+            """Per query: how far the true score of the returned passage is below the best one, as a share of it (0 = it is a best one)."""
+            got = (x0.double().cuda() * w0[found.cpu()].double().cuda()).sum(1)
+            gap = (s_stored - got) / s_stored.abs()
+            return torch.where(gap > 1e-12, gap, torch.zeros_like(gap))
+
+        loss = below(want)
+        ids = {**common, "record": "ids", "queries": len(x),
+               "pinned_not_truth_stored": int((want != t_stored).sum()), "pinned_not_truth_copy": int((want != t_copy).sum()),
+               "truth_copy_not_truth_stored": int((t_copy != t_stored).sum()), "pinned_below_best": int((loss > 0).sum()),
+               "truth_copy_below_best": int((below(t_copy) > 0).sum()),
+               "score_loss_mean": float(loss[loss > 0].mean()) if (loss > 0).any() else 0.0, "score_loss_max": float(loss.max())}
+        print(f"whose answer, {len(x)} queries. The pinned scorer (BF16 copy, score rounded to BF16, lower id on a tie) returns a passage whose true score is")
+        print(f"  below the best one on {ids['pinned_below_best']} queries, by {100 * ids['score_loss_mean']:.3f}% on average and {100 * ids['score_loss_max']:.3f}% at most "
+              f"(its id differs from the true nearest of the stored embeddings on {ids['pinned_not_truth_stored']}, of the BF16 copies on {ids['pinned_not_truth_copy']})")
+        print(f"  the BF16 copy of the data alone: the true nearest of the copies scores below the best stored one on {ids['truth_copy_below_best']} queries")
+
+        # ---- FAISS, in its own process ----
+        stored = w0.numpy() if w0.dtype in (torch.float16, torch.float32) else w0.float().numpy()
+        np.save(tmp / "corpus.npy", stored)
+        np.save(tmp / "queries.npy", x0.float().numpy())
+        picks = {}
+        for m in ms:
+            gen = torch.Generator().manual_seed(m)
+            picks[f"m{m}"] = torch.stack([torch.randperm(len(x), generator=gen)[:m] for _ in range(20)]).numpy()
+        np.savez(tmp / "batches.npz", **picks)
+        child = subprocess.Popen([a.faiss_python, str(Path(__file__).with_name("faiss_child.py")), str(tmp / "corpus.npy"), str(tmp / "queries.npy"),
+                                  str(tmp / "batches.npz")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def ask(cmd: dict) -> dict:
+            child.stdin.write(json.dumps(cmd) + "\n")
+            child.stdin.flush()
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError(f"the FAISS process ended (exit code {child.poll()})")
+            return json.loads(line)
+
+        try:
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError(f"the FAISS process did not start (exit code {child.poll()}): is {a.faiss_python} the environment with faiss-gpu?")
+            ready = json.loads(line)
+            common.update({"faiss": ready["faiss"], "faiss_numpy": ready["numpy"]})
+            fid = ask({"do": "ids", "m": max(ms)})
+            for name in FAISS:
+                f = torch.tensor(fid[name], device="cuda")
+                ids.update({f"{name}_not_truth_stored": int((f != t_stored).sum()), f"{name}_not_pinned": int((f != want).sum()),
+                            f"{name}_below_best": int((below(f) > 0).sum())})
+                print(f"  FAISS {ready['faiss']} {name}: below the best on {ids[f'{name}_below_best']} queries (id differs from the true nearest on "
+                      f"{ids[f'{name}_not_truth_stored']}, from the pinned scorer on {ids[f'{name}_not_pinned']})")
+            ids.update({"faiss": ready["faiss"], "faiss_numpy": ready["numpy"]})
+
+            # ---- this package's kernels, through the blocking path ----
+            heads = {"bf16": lambda q: torch.nn.functional.linear(q, w).float().argmax(-1), "two-pass": plain}
+            sample = fit if a.fit == "queries" else w[torch.randperm(n, generator=torch.Generator().manual_seed(0))[:a.fit_rows].cuda()].float()
+            v = axes(sample, even=True).cuda()
+            for s in [int(s) for s in a.stored.split(",") if s]:
+                if s <= k // GROUP:
+                    heads[f"turned-{s}e{'' if a.fit == 'queries' else '-corpus'}"] = TurnedHead(w, v, s, max_m=max(ms), block_n=a.block_n)
+            go, ok, timed = {}, True, list(FAISS)
+            for name, fn in heads.items():
+                bad = 0
+                for m in ms:
+                    buf, hold = torch.zeros(m, k, dtype=torch.bfloat16, device="cuda"), {}
+                    g = graph_of(lambda _, fn=fn, buf=buf, hold=hold: hold.__setitem__("out", fn(buf)), 1)
+
+                    def call(q, buf=buf, g=g, hold=hold):
+                        buf.copy_(q)
+                        g.replay()
+                        return hold["out"].cpu()
+
+                    go[name, m] = call
+                    bad += sum(int((call(xc[i:i + m]).long() != want[i:i + m].cpu()).sum()) for i in range(0, len(xc) - m + 1, m))
+                ids[f"{name}_not_pinned"] = bad
+                if name == "bf16":
+                    print(f"  BF16 matmul + argmax: differs from the pinned scorer on {bad} query results over the batch sizes {ms} (a number, not a gate)")
+                    timed.append(name)
+                else:
+                    print(f"  gate {name}: {'PASS' if bad == 0 else 'FAIL'} ({bad} wrong ids through the blocking path, batch sizes {ms})")
+                    ok &= bad == 0
+                    if bad == 0:
+                        timed.append(name)
+            ids["gate"] = "PASS" if ok else "FAIL"
+            append(OUT, ids)
+
+            # ---- time and power ----
+            with Monitor() as mon:
+                for m in ms:
+                    qs = [xc[torch.from_numpy(b)].contiguous() for b in picks[f"m{m}"]]
+                    for rnd in range(a.rounds):
+                        for impl in order(tuple(timed), rnd):
+                            if impl in FAISS:
+                                r = ask({"do": "time", "impl": impl, "m": m, "warm": 1.0, "seconds": a.seconds})
+                                calls, t0, t1 = r["calls"], r["t0"], r["t1"]
+                            else:
+                                for seconds in (1.0, a.seconds):
+                                    calls, t0 = 0, time.monotonic()
+                                    while time.monotonic() - t0 < seconds:
+                                        for q in qs:
+                                            go[impl, m](q)
+                                        calls += len(qs)
+                                    t1 = time.monotonic()
+                            append(OUT, {**common, "record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6,
+                                         **mon.summary(t0, t1)})
+        finally:
+            try:
+                child.stdin.write(json.dumps({"do": "quit"}) + "\n")
+                child.stdin.flush()
+                child.wait(timeout=30)
+            except Exception:
+                child.kill()
+    report(rid)
+    print("GATE PASS" if ok else "GATE FAIL (a kernel whose gate failed was not timed)")
+    return int(not ok)
+
+
+def report(rid: str | None) -> None:
+    recs = [json.loads(x) for x in OUT.read_text().splitlines()] if OUT.exists() else []
+    rid = rid or (recs[-1]["run_id"] if recs else None)
+    recs = [r for r in recs if r["run_id"] == rid]
+    if not recs:
+        print("no such run")
+        return
+    ids, kern = next(r for r in recs if r["record"] == "ids"), [r for r in recs if r["record"] == "kernel"]
+    q = ids["queries"]
+    ac = [r["ac_online_min"] for r in kern if r.get("ac_online_min") is not None]
+    print(f"\n{rid}  {ids['gpu_name']}  {ids['n']} rows x {ids['k']}, stored as {ids['stored_dtype']}  FAISS {ids['faiss']}  captured: {ids['states'][:60]}")
+    if "pinned_below_best" in ids:
+        print(f"whose answer ({q} queries): the returned passage scores below the true best of the stored embeddings: pinned scorer {ids['pinned_below_best']} "
+              f"(by {100 * ids['score_loss_mean']:.3f}% mean, {100 * ids['score_loss_max']:.3f}% max), FAISS FP32 {ids['faiss-fp32_below_best']}, "
+              f"FAISS FP16 {ids['faiss-fp16_below_best']}")
+    else:
+        print(f"whose answer ({q} queries): id differs from the true nearest of the stored embeddings (exact ties included): pinned scorer "
+              f"{ids['pinned_not_truth_stored']}, FAISS FP32 {ids['faiss-fp32_not_truth_stored']}, FAISS FP16 {ids['faiss-fp16_not_truth_stored']}")
+    print("blocking calls, host memory in and out: median of the rounds in microseconds per call, GPU watts sampled in the timed window, "
+          "their product in millijoules per call (the GPU alone)" + ("\nON BATTERY in a timed window: the times are not evidence" if ac and min(ac) == 0 else ""))
+    for m in sorted({r["m"] for r in kern}):
+        t, p = {}, {}
+        for r in kern:
+            if r["m"] == m:
+                t.setdefault(r["impl"], []).append(r["us_per_call"])
+                if r.get("power_w_mean") is not None:
+                    p.setdefault(r["impl"], []).append(r["power_w_mean"])
+        t, p = {i: median(v) for i, v in t.items()}, {i: median(v) for i, v in p.items()}
+        base = min(t[f] for f in FAISS)
+        print(f"batch {m}: {'implementation':<14}{'us':>9}{'vs the faster FAISS':>21}{'watts':>8}{'mJ per call':>13}")
+        for i, v in t.items():
+            print(f"          {i:<14}{v:>9.1f}{base / v:>20.2f}x" + (f"{p[i]:>8.1f}{p[i] * v / 1e3:>13.2f}" if i in p else ""))
+    print(f"gate: {ids['gate']} (the two-pass and turned kernels against the pinned scorer, through the blocking path)")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("cmd", choices=("run", "report"))
+    p.add_argument("--cache")
+    p.add_argument("--rows", type=int, default=0, help="use the first this many rows (0 = all the kernel can hold)")
+    p.add_argument("--stored", default="2,3", help="turned kernels to include: groups stored, dimensions mixed")
+    p.add_argument("--fit", default="queries", choices=("queries", "corpus"), help="what the turned kernels' axes are fitted to")
+    p.add_argument("--fit-rows", type=int, default=65536, help="rows sampled for a corpus fit")
+    p.add_argument("--m", default="1,16")
+    p.add_argument("--block-n", type=int, default=256)
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--seconds", type=float, default=3.0)
+    p.add_argument("--faiss-python", default=".venv-faiss/bin/python")
+    p.add_argument("--tmp", default="cache/faiss_tmp", help="where the corpus and queries are written for the FAISS process (inside cache/: never uploaded)")
+    p.add_argument("--run")
+    a = p.parse_args()
+    raise SystemExit(run(a) if a.cmd == "run" else report(a.run))
+
+
+if __name__ == "__main__":
+    main()

@@ -3,6 +3,7 @@ Certified_Precision_Adaptive_QSA_Implementation.md
 
 # Environments and caches
 .venv/
+.venv-faiss/
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -4,7 +4,9 @@ tpc/bench/turned.py — PURPOSE
 Does a first pass in turned axes that reads fewer groups make the top-1 kernel FASTER, not only lighter? (tpc/head/turned.py)
 
 Input: the states file of tpc.bench.embed_beir or tpc.bench.states: {"h": queries, "seq", "w": rows, "src"} in BF16. The axes are
-fitted on the queries of the first half of `seq` only; the other queries are searched.
+fitted on the queries of the first half of `seq` only; the other queries are searched. With --fit corpus (or both) the same
+kernel also runs with axes fitted to a fixed random sample of the ROWS, which is what earlier exact searches fit to: the
+difference between the two is what fitting to queries is worth. Names ending in "-corpus" are those settings.
 
 For each setting (how many groups of 128 turned dimensions the first pass stores, and whether the dimensions inside a group are
 mixed), in this order:
@@ -13,8 +15,10 @@ mixed), in this order:
   work     16-row blocks re-scored per query, and the bytes the first pass reads
   time     CUDA-graph replays, in rotating order, against the plain BF16 matmul + argmax and against the 4-bit two-pass kernel in
            the original axes
+  energy   GPU watts sampled during each timed window (tpc.bench.common.Monitor) times the time per call. The GPU alone
 
     python -m tpc.bench.turned run --cache <states.pt> [--rows 0] [--stored 2,3,4] [--m 1,16] [--block-n 256] [--rounds 3] [--seconds 3]
+                                 [--fit queries|corpus|both] [--fit-rows 65536] [--mix both|yes|no]
     python -m tpc.bench.turned report [--run <id>]
 """
 from __future__ import annotations
@@ -54,16 +58,23 @@ def run(a) -> int:
         want = torch.cat([plain(x[i:i + max(ms)].contiguous(), prune=False).long().clone() for i in range(0, len(x), max(ms))])
         matmul = torch.cat([torch.nn.functional.linear(x[i:i + 64], w).float().argmax(-1) for i in range(0, len(x), 64)])
         print(f"reference: the full rescore. The BF16 matmul's argmax differs from it on {int((matmul != want).sum())} of {len(x)} queries (a number, not a gate)")
-        heads = {"two-pass": (plain, g, None)}
-        for even in (False, True):
-            v = axes(fit, even=even).cuda()
-            for stored in [int(s) for s in a.stored.split(",")]:
-                if stored <= g:
-                    heads[f"turned-{stored}{'e' if even else ''}"] = (TurnedHead(w, v, stored, max_m=max(ms), block_n=a.block_n), stored, even)
-        print(f"{'first pass':<12}{'stored':>7}{'mixed':>6}{'MB read':>9}{'ratio':>7}   " + "   ".join(f"batch {m}: gate, blocks mean / p95 / max" for m in ms))
+        heads = {"two-pass": (plain, g, None, None)}
+        fits = {"queries": fit} if a.fit in ("queries", "both") else {}
+        if a.fit in ("corpus", "both"):
+            pick = torch.randperm(n, generator=torch.Generator().manual_seed(0))[:a.fit_rows].cuda()
+            fits["corpus"] = w[pick].float()
+            common["corpus_fit_rows"] = len(pick)
+        for src, sample in fits.items():
+            for even in {"both": (False, True), "yes": (True,), "no": (False,)}[a.mix]:
+                v = axes(sample, even=even).cuda()
+                for stored in [int(s) for s in a.stored.split(",")]:
+                    if stored <= g:
+                        name = f"turned-{stored}{'e' if even else ''}{'' if src == 'queries' else '-corpus'}"
+                        heads[name] = (TurnedHead(w, v, stored, max_m=max(ms), block_n=a.block_n), stored, even, src)
+        print(f"{'first pass':<19}{'stored':>7}{'mixed':>6}{'MB read':>9}{'ratio':>7}   " + "   ".join(f"batch {m}: gate, blocks mean / p95 / max" for m in ms))
         timed = []
-        for name, (head, stored, even) in heads.items():
-            rec = {**common, "record": "work", "impl": name, "stored": stored, "even": even, "bytes_read": head.bytes_read,
+        for name, (head, stored, even, src) in heads.items():
+            rec = {**common, "record": "work", "impl": name, "stored": stored, "even": even, "fit": src, "bytes_read": head.bytes_read,
                    "bytes_ratio": head.bytes_read / plain.bytes_read, "blocks_per_row": n // 16}
             cells, good = [], True
             for m in ms:
@@ -82,7 +93,7 @@ def run(a) -> int:
             ok &= good
             if good:
                 timed.append(name)
-            print(f"{name:<12}{stored:>7}{'' if even is None else 'yes' if even else 'no':>6}{head.bytes_read / 1e6:>9.1f}{rec['bytes_ratio']:>7.2f}   " + "   ".join(cells), flush=True)
+            print(f"{name:<19}{stored:>7}{'' if even is None else 'yes' if even else 'no':>6}{head.bytes_read / 1e6:>9.1f}{rec['bytes_ratio']:>7.2f}   " + "   ".join(cells), flush=True)
         fns = {"bf16": lambda q: torch.nn.functional.linear(q, w).float().argmax(-1), **{name: heads[name][0] for name in timed}}
         for m in ms:
             gen = torch.Generator().manual_seed(m)
@@ -109,17 +120,24 @@ def report(rid: str | None) -> None:
         print("no such run")
         return
     work = {r["impl"]: r for r in recs if r["record"] == "work"}
-    print(f"\n{rid}  {recs[0]['gpu_name']}  {recs[0]['n']} rows x {recs[0]['k']}  captured: {recs[0]['states'][:70]}\nmedian of the rounds, microseconds per call")
-    for m in sorted({r["m"] for r in recs if r["record"] == "kernel"}):
-        t = {}
-        for r in recs:
-            if r["record"] == "kernel" and r["m"] == m:
+    kern = [r for r in recs if r["record"] == "kernel"]
+    ac = [r["ac_online_min"] for r in kern if r.get("ac_online_min") is not None]
+    print(f"\n{rid}  {recs[0]['gpu_name']}  {recs[0]['n']} rows x {recs[0]['k']}  captured: {recs[0]['states'][:70]}\nmedian of the rounds: microseconds per call, "
+          f"GPU watts sampled in the timed window, and their product in millijoules per call (the GPU alone)"
+          + ("\nON BATTERY in a timed window: the times are not evidence" if ac and min(ac) == 0 else ""))
+    for m in sorted({r["m"] for r in kern}):
+        t, p = {}, {}
+        for r in kern:
+            if r["m"] == m:
                 t.setdefault(r["impl"], []).append(r["us_per_call"])
-        t = {i: median(v) for i, v in t.items()}
-        print(f"batch {m}: {'first pass':<12}{'us':>9}{'vs BF16 matmul':>16}{'vs two-pass, 4 bits':>21}{'bytes read':>12}{'blocks re-scored':>18}")
+                if r.get("power_w_mean") is not None:
+                    p.setdefault(r["impl"], []).append(r["power_w_mean"])
+        t, p = {i: median(v) for i, v in t.items()}, {i: median(v) for i, v in p.items()}
+        print(f"batch {m}: {'first pass':<19}{'us':>9}{'vs BF16 matmul':>16}{'vs two-pass, 4 bits':>21}{'watts':>8}{'mJ per call':>13}{'bytes read':>12}{'blocks re-scored':>18}")
         for i, v in t.items():
             wk = work.get(i, {})
-            print(f"          {i:<12}{v:>9.1f}{t['bf16'] / v:>15.2f}x{t['two-pass'] / v:>20.2f}x"
+            print(f"          {i:<19}{v:>9.1f}{t['bf16'] / v:>15.2f}x{t['two-pass'] / v:>20.2f}x"
+                  + (f"{p[i]:>8.1f}{p[i] * v / 1e3:>13.2f}" if i in p else f"{'':>21}")
                   + (f"{wk['bytes_ratio']:>11.2f}x{wk[f'blocks_mean_m{m}']:>18.1f}" if wk else ""))
     bad = [i for i, r in work.items() if r["gate"] != "PASS"]
     print("gate: every timed setting returned the id of the full rescore on every searched query" + (f"; NOT TIMED, gate failed: {bad}" if bad else ""))
@@ -135,6 +153,9 @@ def main() -> None:
     p.add_argument("--block-n", type=int, default=256)
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--seconds", type=float, default=3.0)
+    p.add_argument("--fit", default="queries", choices=("queries", "corpus", "both"), help="what the axes are fitted to")
+    p.add_argument("--fit-rows", type=int, default=65536, help="rows sampled for a corpus fit")
+    p.add_argument("--mix", default="both", choices=("both", "yes", "no"), help="mix the dimensions inside each group")
     p.add_argument("--run")
     a = p.parse_args()
     raise SystemExit(run(a) if a.cmd == "run" else report(a.run))

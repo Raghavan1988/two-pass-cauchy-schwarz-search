@@ -8,6 +8,10 @@ the user's go-ahead with its expected cost (AGENTS.md, rule 14).
         Embeds a public retrieval set on the GPU, then runs the retrieval work study, the top-1 kernel timing and the certified
         turned-axes study on it. Data: CAPTURED embeddings of a public set, made and kept on Modal, never uploaded from here.
 
+    modal run --detach cloud/modal_jobs.py::faiss [--rows 1048576] [--gpu L40S]
+        FAISS's exact GPU search (GpuIndexFlatIP, FP32 and FP16 storage) against the kernels here on the stored embeddings, with the
+        meter check and the turned kernel fitted to queries and to the corpus. FAISS runs in an environment of its own in the image.
+
 Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/, results/ or private notes.
 Brought back: results/cloud/<name>/ with the result records and logs. Embeddings stay in the Modal Volume `tpc-work`.
 The image and its check against requirements.lock are those of cloud/modal_app.py.
@@ -55,18 +59,28 @@ def differences(pins: list[str]) -> list[str]:
     return out
 
 
-image = (
+base = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("build-essential", "git")
     .uv_pip_install(*locked())
     .uv_pip_install("pyarrow")                                         # only to read public parquet files; the lock is checked afterwards
-    .env({"HF_HOME": "/hf", "TPC_PLATFORM": "modal", "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"})
-    .add_local_dir(ROOT / "tpc", f"{REMOTE}/tpc", ignore=SKIP)
-    .add_local_dir(ROOT / "tests", f"{REMOTE}/tests", ignore=SKIP)
-    .add_local_dir(ROOT / "traces", f"{REMOTE}/traces")
-    .add_local_file(ROOT / "pyproject.toml", f"{REMOTE}/pyproject.toml")
-    .add_local_file(ROOT / "requirements.lock", f"{REMOTE}/requirements.lock")
 )
+
+
+def with_repo(img):
+    return (img.env({"HF_HOME": "/hf", "TPC_PLATFORM": "modal", "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"})
+            .add_local_dir(ROOT / "tpc", f"{REMOTE}/tpc", ignore=SKIP)
+            .add_local_dir(ROOT / "tests", f"{REMOTE}/tests", ignore=SKIP)
+            .add_local_dir(ROOT / "traces", f"{REMOTE}/traces")
+            .add_local_file(ROOT / "pyproject.toml", f"{REMOTE}/pyproject.toml")
+            .add_local_file(ROOT / "requirements.lock", f"{REMOTE}/requirements.lock"))
+
+
+image = with_repo(base)
+# FAISS's GPU build links CUDA 12 libraries and the locked torch is a CUDA 13 build: FAISS gets an environment of its own, and the
+# locked one stays as it is (tpc/bench/faiss_child.py runs in /opt/faiss, everything else in the locked environment).
+FAISS_PY = "/opt/faiss/bin/python"
+faiss_image = with_repo(base.run_commands("python -m venv /opt/faiss", f"{FAISS_PY} -m pip install --no-cache-dir faiss-gpu==1.16.1 numpy==2.3.5"))
 app = modal.App("tpc-jobs", image=image)
 hf_cache = modal.Volume.from_name("tpc-hf-cache", create_if_missing=True)
 work = modal.Volume.from_name("tpc-work", create_if_missing=True)
@@ -170,6 +184,31 @@ def turned_job(rows: int, git_sha: str, name: str) -> dict:
     return keep(collect(log), name)
 
 
+@app.function(image=faiss_image, gpu="L40S", timeout=45 * 60, cpu=8, memory=65536, volumes=VOLUMES, max_containers=1)
+def faiss_job(rows: int, git_sha: str, name: str) -> dict:
+    """
+    On the embeddings that retrieval_job stored: the meter check (tpc.bench.power_check), FAISS's exact GPU search against the
+    kernels here (tpc.bench.faiss_cmp) at 262,144 rows and at `rows`, and the turned kernel with axes fitted to queries and to
+    the corpus (tpc.bench.turned --fit both).
+    """
+    import os
+
+    bad = ready()
+    if bad:
+        return keep({"exit_code": 3, "error": bad, "files": {}}, name)
+    env = {**os.environ, "TPC_GIT_SHA": git_sha, "TPC_RESULTS": f"{REMOTE}/results"}
+    emb, log = f"/work/emb_beir_nq_{rows}", {}
+    if not pathlib.Path(emb, "states.pt").exists():
+        return keep({"exit_code": 4, "error": f"{emb} is not on the Volume: run the retrieval job first", "files": {}}, name)
+    log.setdefault("_text", {})["embed_meta.json"] = pathlib.Path(emb, "meta.json").read_text()
+    step("power_check", ["tpc.bench.power_check", "run"], env, log)
+    cmp = ["tpc.bench.faiss_cmp", "run", "--cache", f"{emb}/states.pt", "--stored", "2,3", "--fit", "corpus", "--faiss-python", FAISS_PY, "--tmp", "/tmp/faiss_tmp"]
+    step("faiss_262144", [*cmp, "--rows", "262144", "--block-n", "64"], env, log)
+    step(f"faiss_{rows}", [*cmp, "--block-n", "256"], env, log)
+    step("turned_fit", ["tpc.bench.turned", "run", "--cache", f"{emb}/states.pt", "--block-n", "256", "--stored", "1,2,3,4", "--fit", "both"], env, log)
+    return keep(collect(log), name)
+
+
 SPEC = '--speculative-config {"method":"draft_model","model":"%s","num_speculative_tokens":%d}'
 
 
@@ -239,6 +278,15 @@ def spec(model: str = "Qwen/Qwen3-4B", draft: str = "Qwen/Qwen3-0.6B", tokens: i
     print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
     t0 = time.time()
     bring_back(spec_job.with_options(gpu=gpu, timeout=minutes * 60).remote(model, draft, tokens, requests, rounds, sha(), name), name, t0, gpu)
+
+
+@app.local_entrypoint()
+def faiss(rows: int = 1048576, gpu: str = "L40S", minutes: int = 45):
+    """FAISS's exact GPU search against the kernels here, the meter check, and query-fitted against corpus-fitted axes."""
+    name = time.strftime(f"modal-faiss-{gpu.lower()}-%Y%m%d-%H%M%S")
+    print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
+    t0 = time.time()
+    bring_back(faiss_job.with_options(gpu=gpu, timeout=minutes * 60).remote(rows, sha(), name), name, t0, gpu)
 
 
 @app.local_entrypoint()
