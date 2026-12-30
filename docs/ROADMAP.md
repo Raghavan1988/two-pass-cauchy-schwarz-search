@@ -1,7 +1,7 @@
 # Roadmap
 
-Ordered by what would change a decision soonest. Tick a box only when its result is in `results/` and noted in
-`worklog.md`. The README's status table says what is already measured.
+Ordered by what would change a decision soonest. A box is ticked only when its result is in `results/` and noted in
+`worklog.md`. [RESULTS.md](RESULTS.md) has what is already measured.
 
 ## 1. Output head
 
@@ -12,10 +12,12 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] A first pass below 4 bits (fewer bits, fewer dimensions, fitted and random rotations, block-wise rotations,
       a 4-bit middle level). Result: about 18% fewer modelled bytes at best; not worth a kernel on this head.
 - [x] The verify check of `tpc.e2e.run`: the count against vLLM's head is reported, the gate is the replay of every
-      differing token against the pinned scorer (`docs/METHOD.md`, "The serving gate"). Decided by the user.
+      differing token against the pinned scorer (`docs/METHOD.md`, "The serving gate").
 - [ ] The saved cases of a verify run (`mismatches.pt`) are git-ignored, so a gate cannot be re-run from a clone.
       Store them in a small text form if that matters.
-- [ ] Accuracy with more than one run per head, a second dataset, and a calibrated INT4 head as the baseline.
+- [x] Accuracy with three runs per head, a second data set (SVAMP) and a calibrated INT4 head
+      (`e2e-20261229-103726-06a727`, `e2e-20261229-090746-fc9bd7`). The round-to-nearest INT4 head lost answers on
+      GSM8K, the calibrated one did not clearly, and on SVAMP no head stood out.
 - [ ] A second and third model family (the head width and vocabulary change the balance): Qwen3-8B, a Llama, a Gemma.
 - [ ] Data-centre GPUs (L4, L40S, H100) through `cloud/modal_app.py --tier full`. Memory bandwidth differs a lot from
       a laptop GPU, and so may the gain.
@@ -27,11 +29,11 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 ## 2. Sparse-attention indexer
 
 - [x] Native scorer, three bounds, four configurations, exactness tests. Synthetic pruning study.
-- [x] **Capture real queries and keys** from a model with a learned indexer (2026-12-29): Qwen/Qwen4-35B-A3B on
+- [x] Capture real queries and keys from a model with a learned indexer (2026-12-29): Qwen/Qwen4-35B-A3B on
       three documents of 131,072 tokens, all ten indexed layers, with `tpc/bench/indexer_capture.py` on a Modal H200
       (job `modal-qsa-h200-20261229-195337`, capture gate PASS). Studied with `tpc/bench/indexer_turned.py`
       (`indexerturned-20261229-195955-4bbdbd`): exact on all 1,920 rows in all 3,420 settings, no fallbacks.
-- [x] **A first pass in fitted axes with unequal bits** (`tpc/indexer/turned.py`, bound in `docs/METHOD.md` §9):
+- [x] A first pass in fitted axes with unequal bits (`tpc/indexer/turned.py`, bound in `docs/METHOD.md` §9):
       1.046× the bytes of the best plain first pass on captured rows, 1.016–1.056× per layer. A loss by the
       thresholds set before the run (0.8× a win, 1.0× a loss). Stopped. Queries and keys are each concentrated, but
       in different directions.
@@ -41,13 +43,14 @@ Ordered by what would change a decision soonest. Tick a box only when its result
       configuration gives 4 heads of 128 dimensions, one key per 4 tokens and the top 512 blocks, and the FP64
       reference scan selected the same blocks as the model's own FP32 scorer in transformers 5.27.1 on 1,920 of
       1,920 captured rows. vLLM's scoring kernel has not been compared on real rows.
-- [ ] If at least about 80% of visible keys avoid a native score on real rows (report p50 and p95): write an indexer
-      kernel. If not: stop, and write up the negative result. **Measured (`indexerturned-20261229-195955-4bbdbd`): not with 4 bits** (37.7% of
-      keys avoided at p50, 10.5% at p95). **With 6 bits, only from 32,768 tokens upward**: 89.6% / 85.3% avoided
-      (p50 / p95) between 32,768 and 65,536 tokens and 94.6% / 91.6% above, but 75.6% / 59.9% below 32,768 tokens.
-      Bytes read against a BF16 scan: 0.507× over all rows, 0.45× at the longest contexts, with a floor of 0.41×.
-      So a kernel would need a 6-bit first pass and could at most about halve the bytes of the scan. Not started:
-      whether that ceiling is worth a kernel is the user's decision.
+- [x] The bar set before the capture: an indexer kernel is worth writing only if about 80% of the visible keys
+      avoid a native score on real rows, at p50 and at p95. Measured (`indexerturned-20261229-195955-4bbdbd`): not
+      with 4 bits (37.7% of the keys avoided at p50, 10.5% at p95). With 6 bits only from 32,768 tokens upward:
+      89.6% / 85.3% avoided (p50 / p95) between 32,768 and 65,536 tokens and 94.6% / 91.6% above, but 75.6% / 59.9%
+      below 32,768 tokens. Bytes read against a BF16 scan: 0.507× over all rows, 0.45× at the longest contexts, with
+      a floor of 0.41×.
+- [ ] Open decision: a kernel would need a 6-bit first pass and could at most about halve the bytes of the scan.
+      Whether that ceiling is worth a kernel has not been decided, and no kernel has been started.
 - [ ] With FP8 native keys an INT4 first pass can save at most half the bytes. Decide whether that ceiling is worth a
       kernel before writing one.
 - [ ] Masks that serving really applies: the open block, forced local keys, per-request prefixes in a batch.
@@ -77,27 +80,24 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] Axes fitted to the corpus instead of to queries: as fast or faster, fewer blocks re-scored
       (`turned-20261229-160612-8c934b`). On 75,200 passages the turned kernel is slower than the 4-bit kernel
       (`turned-20261229-160004-41563e`).
-- [ ] **A native scorer for retrieval that compares in FP32**, so that the kernel returns the passage an FP32 scan
+- [ ] A native scorer for retrieval that compares in FP32, so that the kernel returns the passage an FP32 scan
       returns. It changes the pinned scorer and the meaning of the bound: derivation in `docs/METHOD.md`, enclosure
       tests and the adversarial suite first. Until then the retrieval result is "a BF16 scan's answer, faster".
 - [ ] A second corpus and embedding model, top-k in the kernel, cuVS, and queries that drift from the sample the
       axes were fitted on.
-- [ ] **Done in part (see above): a fitted rotation with unequal bits for the first pass**, on that real embedding set. On the output
-      head it cut modelled bytes by about 18% (`headcascade-20261228-234829-103849`), too little there because the
-      head is a small part of a decode step. In retrieval the scan is most of the work. Order: energy spectrum of
-      the embeddings first (stop if it is flat), then the work study with batches counted, then the bound with
-      rounding terms in `docs/METHOD.md`, then a kernel. Expected cost for N rows of d dimensions (arithmetic, not
-      measured): one d × d matrix (0.3 MB in BF16 at d = 384), one pass of N·d² multiply-adds to fit and one to
-      rotate the corpus, d² multiply-adds per query.
-- [ ] A top-k kernel, and corpora above 262,144 rows (the head kernel's seed stage caps the row count).
+- [ ] Unequal bit widths per group in a kernel. The kernel stores 4 bits or nothing per group. The work study in
+      PyTorch left 10.5 passages for a native score with 2 bits on average, against 14.6 with 4 bits everywhere
+      (`rotation-20261229-210936-9df705`), so there may be more to gain; no time has been measured for it.
+- [ ] A top-k kernel, and corpora above 1,048,576 rows. The kernel's seed stage holds 4,096 tiles of `--block-n`
+      rows, and 256 rows per tile is the largest setting that was run.
 - [ ] Dispatch: on data without clear neighbours and at larger batches the two-pass kernel was slower than a plain
       matmul. Detect that from the first pass and fall back.
 
 ## 5. Across applications
 
-- [x] The four bugs from the outside reviews: masked ids are excluded by id and a non-finite bound is a counted
-      fallback; the Triton head refuses non-contiguous weights; the suite holds back every step behind a failed
-      gate; the Modal image installs `requirements.lock` and checks it.
+- [x] Four bugs fixed on 2026-12-29: masked ids are excluded by id and a non-finite bound is a counted fallback;
+      the Triton head refuses non-contiguous weights; the suite holds back every step behind a failed gate; the
+      Modal image installs `requirements.lock` and checks it.
 - [ ] One kernel family instead of a head kernel reused for retrieval: screen, seed, re-score and pick are the same
       four stages everywhere.
 - [ ] Tighter bounds than plain Cauchy–Schwarz per group: smaller bound groups, rotations before quantization,
@@ -108,10 +108,12 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [ ] Energy at a fixed request rate instead of at saturation, and a reading that is not the GPU's own (a wall meter,
       or a data-centre GPU with a board-level sensor).
 - [ ] First use of `cloud/runpod_bootstrap.sh` on a rented RTX 4090, to compare a desktop card with the laptop one.
+- [ ] The headline measurements again from a committed tree. Most records carry a commit id that ends in `-dirty`
+      (`results/README.md` says why), and the saved cases of the verify gates are not in the repository.
 
 ## Stopping rules
 
-- A path whose correctness gate fails gets no benchmark and no README number until it passes.
+- A path whose correctness gate fails gets no benchmark and no quoted number until it passes.
 - A path that is not faster than the optimized native path, with all overhead counted, is reported as a negative
   result and not tuned further without a new idea.
 - No claim of novelty without a fresh literature and code search (`docs/PRIOR_ART.md`).

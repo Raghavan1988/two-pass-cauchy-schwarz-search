@@ -86,8 +86,8 @@ A row may be allowed only some of the candidates (a mask). Two rules keep that s
   interval that is finite in FP64 can become infinite when it is rounded to FP32. A row with any such end on a valid
   candidate takes the full native scan of its valid candidates and is counted as a fallback.
 
-Both were found by outside review on one case (query 10¹⁰, head weight −10³⁰, key 0 masked): the old code returned
-the masked key and reported −1 rejected candidates. It is now a test.
+Both rules come from one failing case (query 10¹⁰, head weight −10³⁰, key 0 masked): an earlier version returned the
+masked key and reported −1 rejected candidates. The case is now a test.
 
 ## 4. What "exact" means here
 
@@ -107,14 +107,20 @@ scorer has to be pinned, down to its arithmetic.
 
 **What the last row of the table costs in retrieval.** For BF16 inputs the pinned scorer rounds the score to BF16, as
 a language-model head does. A BF16 value has 8 significant bits, so two passages whose scores differ by less than
-one BF16 step (0.4% to 0.8% of the score) can round to the same value, and then the lower id wins. That is the model's own arithmetic for an output
-head. For embeddings it is a choice of this repository, and a search in FP32 chooses differently: on 1,048,576 real
-passages the pinned scorer's passage had a true score (FP64 on the stored embeddings) below the best one on 28 of
-1,024 queries, by 0.17% on average and 0.36% at most, and on 95 of 2,048 queries on a corpus of 75,200
-(`faiss-20261229-162405-4a6156`, `faiss-20261229-162705-860d7f`). The certificate is not at fault: every kernel
-returned the pinned scorer's id on every query. The reference is coarser than the one a reader of a retrieval result
-expects. A scorer that compares the FP32 tree sums without the final rounding would be the finer reference; it is a
-different native scorer and needs its own bound terms and tests before any kernel uses it.
+one BF16 step (0.4% to 0.8% of the score) can round to the same value, and then the lower id wins. That is the
+model's own arithmetic for an output head. For embeddings it is a choice of this repository, and a search in FP32
+chooses differently.
+
+- On 1,048,576 captured passages the pinned scorer's passage had a true score below the best one on 28 of 1,024
+  queries, by 0.17% on average and 0.36% at most (`faiss-20261229-162405-4a6156`). The true score is an FP64 scan of
+  the stored embeddings, and that file stores them in BF16, so the 28 count the rounding of the score only.
+- On 75,200 passages stored in FP32 it was 95 of 2,048 queries. An exact scan of their BF16 copies was below the
+  best on 7 (`faiss-20261229-162705-860d7f`).
+
+The certificate is not at fault: every kernel returned the pinned scorer's id on every query. The reference is
+coarser than the one a reader of a retrieval result expects. A scorer that compares the FP32 tree sums without the
+final rounding would be the finer reference; it is a different native scorer and needs its own bound terms and tests
+before any kernel uses it.
 
 | Path | Native scorer |
 |---|---|
@@ -122,9 +128,9 @@ different native scorer and needs its own bound terms and tests before any kerne
 | `tpc/head/kernel.py` | The kernel's own full scan, `head(x, prune=False)`: the same arithmetic as its second pass, applied to every block. |
 
 The Triton head and PyTorch's `F.linear(...).argmax()` are two scorers of the same formula. Agreement between them
-is counted, not guaranteed, and it is not complete (next section). The indexer's
-native scorer here is an FP64 oracle, not the arithmetic of any serving backend: matching a backend bit for bit means
-pinning that backend's data type, order and tie rule first.
+is counted, not guaranteed, and it is not complete (next section). The indexer's native scorer here is an FP64
+reference, not the arithmetic of any serving backend: matching a backend bit for bit means pinning that backend's
+data type, order and tie rule first.
 
 ### The serving gate
 
@@ -207,14 +213,20 @@ order of summation, and products that underflow). The joint bounds add `Σ w_h �
 2026-12-29 the underflow allowance `d · 2⁻¹⁴⁸` was added to `ρ_h` only and was missing from the joint bounds; it is now
 part of `ε_h`. The gap could only matter for products near 10⁻⁴⁵, and no failing case was found, but it was not covered.
 
+The native scorer rounds too. Its products `q_h · k` are exact in FP64, so to first order it loses one unit of FP64
+round-off per level of the tree over the d dimensions, one in each product with `w_h`, and one per level of the tree
+over the H heads: `⌈log2 d⌉ + ⌈log2 H⌉ + 1` units. `native_error` in `tpc/indexer/reference.py` allows 5 more for the
+higher-order terms, and `finish` adds the result to both ends of every interval.
+
 Two facts about the published indexers shaped this, both read from source on 2026-12-28:
 
 - **DeepSeek's head weights can be negative.** They come from a plain linear layer. A bound that assumes non-negative
   weights is unsound there, which is why `joint_active` exists.
 - **Qwen's indexer sums `relu(q_h · k)` over heads without weights**, accumulated in FP32, and its keys are BF16 by
   default with FP8 as an option (the Triton kernel in vLLM 0.35.0, `models/qwen4_exp/nvidia/ops/qsa_indexer.py`).
-  The preset in `tpc/indexer/reference.py` has that form. The head count comes from the model's configuration and
-  was not checked. The native scorer here still sums in its own fixed order, not in that kernel's order.
+  The preset in `tpc/indexer/reference.py` has that form. Its 4 heads of 128 dimensions and its top 512 were
+  confirmed on the tensors captured from Qwen4-35B-A3B. The native scorer here still sums in its own fixed order,
+  not in that kernel's order.
 
 ## 7. Why it sometimes prunes little
 
@@ -240,14 +252,18 @@ bytes read  =  first-pass bytes per candidate  +  (share needing a native score)
 A BF16 output head stores 2 bytes per value and an INT4 copy half a byte, so the first pass reads about a quarter.
 That is where the head's speed-up comes from. If the native values are already FP8 (1 byte per value), an INT4 first
 pass can save at most half, and an INT8 first pass saves nothing. Fewer bytes read is also not the same as less
-time: a kernel has to turn it into latency, which is why the README separates measured kernel time from modelled
-traffic.
+time: a kernel has to turn it into latency, which is why [RESULTS.md](RESULTS.md) separates measured kernel time
+from modelled traffic.
 
 ## 9. Turned axes with unequal bits
 
 `tpc/rotated.py` runs the first pass in other axes than the ones the data is stored in, and gives each group of
 turned dimensions its own number of bits (0, or 2 to 8). The native scorer and the second pass do not change:
 survivors are scored with the original `x` and `w` by `tpc/arith.py`. So "exact" keeps its meaning from section 4.
+
+A word on names. The README and [RESULTS.md](RESULTS.md) call this a rotated first pass, because the matrix that
+is used in practice is a rotation fitted to data. The code and the records say `turned`, because the bound below
+holds for any matrix and never uses that it is a rotation.
 
 **Why turn.** The bound of section 2 is a sum over groups of `‖x_g‖ · r_g`. In the stored axes a query is spread
 over all groups alike, so every group needs the same precision. In axes fitted to queries (the eigenvectors of their
@@ -387,6 +403,6 @@ returns the native top-k for k = 1, 5, 32, N and above N in all four configurati
 the lower id, with masks and short prefixes, and with queries that cannot be certified. Removing the radius of the
 groups that are not stored, of the stored groups, or the residual is caught.
 
-**Measured** on queries and keys captured from Qwen4-35B-A3B (`indexerturned-20261229-195955-4bbdbd`, 1,920 rows): the same blocks as the native
-scan on every row in every setting, and 1.046× the bytes of the best plain first pass. The bound is sound and, on
-this indexer, of no use: the README has the table.
+**Measured** on queries and keys captured from Qwen4-35B-A3B (`indexerturned-20261229-195955-4bbdbd`, 1,920 rows):
+the same blocks as the native scan on every row in every setting, and 1.046× the bytes of the best plain first pass.
+The bound is sound and, on this indexer, of no use. [RESULTS.md](RESULTS.md), section 3, has the table.
