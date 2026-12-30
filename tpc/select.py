@@ -1,14 +1,13 @@
 """
-tpc/select.py — PURPOSE
-=======================
 Exact top-k from certified intervals. Both strategies return the ids the full native scan would return under the tie rule
 (higher score, then lower id), and count how many native scores they needed.
 
-    seeded     Score the screen's k leaders natively. The k-th of those scores is a floor no winner can be below. Rule out
-               every candidate whose upper end is under the floor; score the rest natively. (The output head's method, for any k.)
+    seeded     Score the k leaders of the first pass (the "screen") natively. The k-th of those scores is a floor no winner
+               can be below. Rule out every candidate whose upper end is under the floor; score the rest natively. (The
+               output head's method, for any k.)
     interval   tau_L = k-th largest lower end, tau_U = (k+1)-th largest upper end.
                  hi < tau_L   k others are surely better: out
-                 lo > tau_U   at most k-1 others can reach it: in, WITHOUT a native score
+                 lo > tau_U   at most k-1 others can reach it: in, without a native score
                  otherwise    undecided: score natively, closest to the boundary first if `batch` is set, and classify again
                (After Fagin, Lotem and Naor, PODS 2001: bounds can settle membership before scores are known.)
 
@@ -20,7 +19,7 @@ native(m, ids) -> the native scores of those ids for row m. Optional:
     valid [M, N]                  candidates a row may select; a row with fewer than k valid ones returns them all, -1 padded
     ok [M]                        False sends the row to the full native scan (counted in `fallback`)
 
-A row is certified only if `ok` says so AND every lo and hi of its valid candidates is a finite number: a bound that overflowed
+A row is certified only if `ok` says so and every lo and hi of its valid candidates is a finite number: a bound that overflowed
 or is NaN certifies nothing, and such a row takes the full native scan. Masked candidates are excluded by id, at every step
 (seeds, survivors, accepted and rejected sets), never by a sentinel score that a valid candidate could tie.
 """
@@ -49,7 +48,7 @@ class Selection:
 
 
 def _rows(lo, hi, k, valid, ok):
-    """Per row: (m, ids of valid candidates or None for all, k capped at their number, certified?)."""
+    """Per row: (m, ids of valid candidates or None for all, k capped at their number, their number, certified?)."""
     m_rows, n = lo.shape
     for m in range(m_rows):
         ids = None if valid is None else valid[m].nonzero()[:, 0]
@@ -81,7 +80,8 @@ def reference(native, m_rows: int, n: int, k: int, valid=None, device=None) -> t
 def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tighten=None, valid=None, ok=None) -> Selection:
     """
     `extra` [M, s]: more seed ids per row (-1 = none), for example a draft token in speculative decoding.
-    `leaders=False` seeds from `extra` alone wherever it names at least k candidates, without looking for the screen's leaders.
+    `leaders=False` seeds from `extra` alone wherever it names at least k candidates. The screen's leaders are then not used
+    (this reference still computes them; a kernel would skip that search).
     """
     n, dev = lo.shape[1], lo.device
     out = Selection.empty(len(lo), k, dev)
@@ -120,7 +120,7 @@ def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tigh
 
 def interval(lo, hi, native, k: int, batch: int | None = None, tighten=None, valid=None, ok=None, ordered: bool = False) -> Selection:
     """
-    ordered=False returns the winning SET, ids ascending: certified winners need no native score.
+    ordered=False returns the winning set, ids ascending: certified winners need no native score.
     ordered=True returns best first, which costs a native score for every certified winner too (counted in n_exact).
     """
     n, dev = lo.shape[1], lo.device

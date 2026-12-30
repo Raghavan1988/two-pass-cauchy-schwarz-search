@@ -1,15 +1,15 @@
 """
-tpc/bench/retrieval.py — PURPOSE
-================================
 Exact nearest-neighbour search over embeddings by two passes.
 
-  work study   Plain PyTorch, FP32 corpus, top-k for several k: the share of the corpus that still needs a native score, and
-               a traffic model (first-pass bytes + that share of the native bytes, relative to the full native scan).
-               Gate: the same ids as the full native scan, every query.
+  work study   Plain PyTorch, FP32 corpus, top-k for several k and both selection rules of tpc/select.py (seeded, interval):
+               the share of the corpus that still needs a native score, and a traffic model (first-pass bytes + that share
+               of the native bytes, relative to the full native scan). Gate: the same ids as the full native scan, every query.
   kernel time  Top-1 over the same corpus stored in BF16, with the Triton kernel written for output heads, against a BF16
-               matmul + argmax. Gate: equal to the kernel's own full scan. The kernel holds at most 262,144 rows.
+               matmul + argmax. Gate: equal to the kernel's own full scan on every timed batch (`prune_errors` in the
+               record), checked before it is timed. The kernel holds at most 4,096 x --block-n rows: 262,144 at the
+               default of 64, 1,048,576 with --block-n 256. It needs d to be a multiple of 128.
 
-By default the corpus is SYNTHETIC (tpc/retrieval.py): random unit vectors with planted neighbours at cosine `closeness`.
+By default the corpus is synthetic (tpc/retrieval.py): random unit vectors with planted neighbours at cosine `closeness`.
 closeness = 0 is the worst case (nothing stands out). Real embeddings: --corpus and --queries, .npy or .pt, [N, d] and [M, d].
 
     python -m tpc.bench.retrieval run [--n 262144] [--d 384] [--m 32] [--bits 4,8] [--closeness 0,0.5,0.8] [--k 1,10,100]
@@ -62,7 +62,7 @@ def work(corpus, q, bits: int, ks: list[int]) -> tuple[list[dict], int]:
 def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int = 64) -> tuple[list[dict], int]:
     import torch
 
-    from tpc.head.kernel import SEED_BLOCK, TwoPassHead
+    from tpc.head.kernel import SEED_BLOCK, SUB, TwoPassHead
 
     w = corpus[: min(len(corpus), SEED_BLOCK * block_n) // block_n * block_n].to(torch.bfloat16).contiguous()
     x = q.to(torch.bfloat16)
@@ -72,16 +72,24 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int =
     for m in ms:
         g = torch.Generator().manual_seed(m)
         xs = [x[torch.randperm(len(x), generator=g)[:m].to(x.device)].contiguous() for _ in range(20)]
-        bad += sum(int((head(v).long() != head(v, prune=False).long()).sum()) for v in xs)
-        blocks = sum(float(head.cnt[:m].sum(1).float().mean()) for v in xs if head(v) is not None) / len(xs)
+        errors, blocks = 0, []
+        for v in xs:                                                    # the gate of this batch size, before anything is timed
+            full = head(v, prune=False).clone()
+            errors += int((head(v) != full).sum())
+            blocks.append(float(head.cnt[:m].sum(1).float().mean()))    # head.cnt belongs to the pruned call just made
+        bad, blocks = bad + errors, sum(blocks) / len(blocks)
+        print(f"kernel, batch {m}: GATE {'FAIL' if errors else 'PASS'} ({errors} prune errors on {len(xs)} batches)", flush=True)
+        if errors:
+            continue                                                    # a setting whose gate fails is not timed
         graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), len(xs)) for i in fns}
         for rnd in range(rounds):
             for impl in order(tuple(fns), rnd):
                 with Monitor() as mon:
                     drive(graphs[impl], len(xs), 1.0)
                     calls, t0, t1 = drive(graphs[impl], len(xs), seconds)
-                out.append({"record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6, "kernel_rows": len(w),
-                            "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // 16, "block_n": block_n, **mon.summary(t0, t1)})
+                out.append({"record": "kernel", "m": m, "round": rnd, "impl": impl, "prune_errors": errors, "us_per_call": (t1 - t0) / calls * 1e6,
+                            "kernel_rows": len(w), "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // SUB, "block_n": block_n,
+                            **mon.summary(t0, t1)})
         del graphs
     return out, bad
 
@@ -96,7 +104,7 @@ def run(a) -> int:
     bad = 0
     with gpu_lock(), torch.inference_mode():
         if a.corpus:
-            sets = [("capture", None, load(a.corpus).float().cuda(), load(a.queries).float().cuda())]
+            sets = [("captured", None, load(a.corpus).float().cuda(), load(a.queries).float().cuda())]
         else:
             sets = [("synthetic", c, *retrieval.synthetic(a.n, a.d, a.m, seed=a.seed, closeness=c, device="cuda")) for c in map(float, a.closeness.split(","))]
         for data, closeness, corpus, q in sets:
@@ -111,6 +119,8 @@ def run(a) -> int:
                 bad += b
                 for r in recs:
                     append(OUT, {**tag, **r})
+            elif not a.no_kernel:
+                print(f"kernel part skipped: d = {corpus.shape[1]} is not a multiple of 128, the kernel's group size", flush=True)
     report(rid)
     print("GATE", "FAIL" if bad else "PASS")
     return int(bool(bad))
@@ -143,7 +153,7 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--corpus")
     p.add_argument("--queries")
@@ -160,10 +170,12 @@ def main() -> None:
     p.add_argument("--block-n", type=int, default=64, help="rows per tile of the kernel's seed stage: it holds up to 4096 x this many rows")
     p.add_argument("--work-queries", type=int, default=0, help="work study on the first this many queries only (0 = all)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--run-id")
+    p.add_argument("--run-id", "--run", help="report: a run id (default: the latest run)")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.run_id)
+    if bool(a.corpus) != bool(a.queries):
+        p.error("--corpus and --queries go together")
     sys.exit(run(a))
 
 

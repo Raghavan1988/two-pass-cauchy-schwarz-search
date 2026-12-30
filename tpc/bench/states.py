@@ -1,6 +1,4 @@
 """
-tpc/bench/states.py — PURPOSE
-=============================
 Real inputs for the output-head checks and benchmarks: the final hidden state at every position where a model predicts an
 answer token, the token it predicted there, and the model's output-head weights.
 
@@ -39,6 +37,7 @@ def capture(model_name: str, questions: int, max_new_tokens: int, batch: int, tr
     hs, nxt, seq, agree = [], [], [], 0
     for b in range(0, len(items), batch):
         chunk = items[b:b + batch]
+        # enable_thinking=False: Qwen3's template then opens no reasoning block (other templates ignore the argument)
         prompts = [tok.apply_chat_template(i["messages"], tokenize=False, add_generation_prompt=True, enable_thinking=False) for i in chunk]
         enc = tok(prompts, return_tensors="pt", padding=True).to("cuda")
         gen = model.generate(**enc, do_sample=False, max_new_tokens=max_new_tokens, pad_token_id=tok.pad_token_id)
@@ -68,7 +67,7 @@ def load_states(cache: str, device: str = "cuda"):
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="Qwen/Qwen3-4B")
     p.add_argument("--out", required=True)
     p.add_argument("--questions", type=int, default=64)

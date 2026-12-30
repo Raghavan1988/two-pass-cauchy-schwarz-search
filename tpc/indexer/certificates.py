@@ -1,6 +1,4 @@
 """
-tpc/indexer/certificates.py — PURPOSE
-=====================================
 Certified intervals for indexer scores  t = sum_h w_h relu(x_h),  x_h = q_h . k,  when only a low-bit copy k_hat is read.
 
 With e = k - k_hat, the screen dot a_h (FP32) and  rho_h >= sum_g ||q_hg|| ||e_g|| + screen rounding,  every x_h lies in
@@ -9,7 +7,7 @@ With e = k - k_hat, the screen dot a_h (FP32) and  rho_h >= sum_g ||q_hg|| ||e_g
   independent    Each head at its own worst case. Positive weights take relu(a_h + rho_h) for the upper end and
                  relu(a_h - rho_h) for the lower; negative weights the other way round. Any number of heads, any signs.
 
-  joint_subsets  The heads share ONE error vector e. For w >= 0,  sum_h w_h relu(x_h) = max over head subsets S of
+  joint_subsets  The heads share one error vector e. For w >= 0,  sum_h w_h relu(x_h) = max over head subsets S of
                  sum_{h in S} w_h x_h, and  sum_{h in S} w_h (q_h . e) = q_S . e  with q_S = sum_{h in S} w_h q_h, so
                      upper = max_S (a_S + rho_S)      lower = max_S (a_S - rho_S)      rho_S = sum_g ||q_Sg|| ||e_g||
                  Since ||q_S|| <= sum_{h in S} ||w_h q_h||, this is never wider than `independent`. 2^H subsets: few heads only.
@@ -82,7 +80,7 @@ def screen(q: torch.Tensor, w: torch.Tensor, proxy: Proxy, hat: torch.Tensor, ga
     qg, qn = group_norms(q, proxy.bound_group)
     radius = proxy.radius.double()
     # eps: the FP32 screen dot in any order, and its products that underflow. The joint bounds sum eps over heads, so the
-    # underflow allowance has to be inside it (until 2026-12-29 it was added to rho only, which the joint bounds do not read).
+    # underflow allowance has to be inside eps and not only in rho (docs/METHOD.md, section 6).
     eps = 1.01 * d * SCREEN_UNIT * qn[..., None] * proxy.hnorm.double()[None, None, :] + d * 2.0**-148
     rho = (qg @ radius.t() + eps) * (1 + 2.0**-30)
     slack = native_error(d, h) * (w.double().abs() * qn).sum(1)[:, None] * proxy.wnorm.double()[None, :]

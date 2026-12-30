@@ -1,14 +1,13 @@
 """
-tpc/rotated.py — PURPOSE
-========================
-Exact top-k of linear scores x . w with a first pass in TURNED axes and an own number of bits per group of turned dimensions.
+Exact top-k of linear scores x . w with a first pass in turned axes, the coordinates V^T x in a basis V fitted to data (usually
+a rotation, hence the module name), and its own number of bits for each group of turned dimensions.
 
 Why turn: the bound of tpc/bounds.py is a sum over groups of ||x_g|| * ||error_g||. In the axes a model happens to use, a query
 is spread over all groups alike, so every group needs the same precision. In axes fitted to the queries (their principal
 directions) a few groups carry most of each query. Those get more bits, the rest get few or none, and the average drops.
 
-The certificate does NOT assume that the matrix V is a rotation, orthogonal, or even invertible. For ANY K x K matrix V and
-ANY vector u, in real arithmetic
+The certificate does not assume that the matrix V is a rotation, orthogonal, or even invertible. For any K x K matrix V and
+any vector u, in real arithmetic
 
     x . w  =  (V^T x) . u  +  x . (w - V u)
 
@@ -19,14 +18,14 @@ With z = V^T x, u_hat the low-bit copy of u, and z~ the FP32 numbers the screen 
             + (z - z~) . u                   turning x in floating point  |.| <= ||z - z~|| * ||u||
             + x . (w - V u)                  V u is not exactly w         |.| <= ||x|| * ||w - V u||
 
-u is DEFINED as the FP64 numbers stored at build time (the computed w V), so nothing is assumed about how well they were
+u is defined as the FP64 numbers stored at build time (the computed w V), so nothing is assumed about how well they were
 computed: whatever V u misses of w is measured in the last term, with the rounding of that measurement added. A poor V, a
 poor u or a poor bit plan makes the interval wider and the search slower. None of them can make the answer wrong.
 
 On top come the terms of tpc/bounds.py: the native tree sum against real arithmetic, the FP32 screen dot in any order, and
 underflow. Every norm is rounded up, the sum is widened and the ends are moved outwards, as there.
 
-The native scorer and the second pass are untouched: survivors are scored with the ORIGINAL x and w by tpc/arith.py. So the
+The native scorer and the second pass are untouched: survivors are scored with the original x and w by tpc/arith.py. So the
 result is the same ids as the full native scan, like tpc/linear.py, whatever the axes.
 
     principal_axes(fit)            V from calibration queries: eigenvectors of their uncentred second moment, most energy first.
@@ -119,7 +118,7 @@ class RotatedIndex:
         hats, rads, un, hn, wn, rn = [], [], [], [], [], []
         for part in w.split(rows):                                    # keeps the FP64 temporaries small
             w64 = part.double()
-            u = w64 @ self.v                                          # u is DEFINED as these FP64 numbers; its quality is measured next
+            u = w64 @ self.v                                          # u is defined as these FP64 numbers; its quality is measured next
             res = (w64 - u @ self.v.T).abs()                          # computed w - V u ...
             res = res + 1.01 * (k + 1) * U64 * (w64.abs() + (u.abs() @ self.absv.T) * (1 + 2.0**-40))     # ... plus what computing it lost
             hat, rad = torch.zeros(len(part), k, device=w.device), torch.empty(len(part), ng, dtype=torch.float64, device=w.device)
@@ -150,7 +149,8 @@ class RotatedIndex:
 
     @property
     def row_bytes(self) -> int:
-        """First-pass bytes per row in a packed layout: codes, an FP16 scale per stored group, a byte per radius, three FP32 slacks."""
+        """First-pass bytes per row in a packed layout: codes, an FP16 scale per stored group, a byte per radius, three FP32 slacks
+        (12 bytes; tpc/quantize.py and tpc/indexer/turned.py count their per-row norms as one byte each)."""
         return sum(b * self.group // 8 + (2 if b else 0) + 1 for b in self.bits) + 12
 
     @property
@@ -159,7 +159,7 @@ class RotatedIndex:
         return self.k * self.k * 8
 
     def native(self, x: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
-        """Native scores [M, C] in the ORIGINAL axes, rounded and ready to compare: the same scorer as tpc/linear.py."""
+        """Native scores [M, C] in the original axes, rounded and ready to compare: the same scorer as tpc/linear.py."""
         return self.arith.round(native_dot(x, self.w if ids is None else self.w[ids], self.arith))
 
     def reference(self, x: torch.Tensor, k: int = 1) -> torch.Tensor:

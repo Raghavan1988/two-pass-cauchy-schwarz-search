@@ -1,12 +1,12 @@
 """
-tpc/head/step_timer/tpc_step_timer_plugin.py — PURPOSE
-======================================================
 Times every step of vLLM's GPU model runner from inside the serving process. Used by tpc/e2e/run.py; does nothing unless
 TPC_STEP_TIMER=<file.jsonl> is set. It works the same with or without the two-pass head, so both sides carry the same (tiny)
-overhead. Written against vLLM 0.35.0.
+overhead. Written against vLLM 0.35.0. vLLM finds it when this folder is on PYTHONPATH (the .dist-info folder declares the
+entry point); tpc/e2e/server.py sets that.
 
 Each step puts one CUDA event in the GPU's queue when it starts and one when its token has been chosen. Nothing waits for them:
-they are read later, in blocks. One line per step:
+they are read later, in blocks of FLUSH steps, so the last block of a run (up to FLUSH - 1 steps) is never written. One line
+per written step:
   n, tokens    requests and tokens scheduled in this step (n = tokens = 8 is a pure decode step at batch 8)
   period_ms    end of the previous step -> end of this one, on the GPU's own clock: the full step, any idle gap included
   span_ms      start -> end of this step on the GPU

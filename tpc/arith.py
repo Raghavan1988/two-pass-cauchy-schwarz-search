@@ -1,7 +1,5 @@
 """
-tpc/arith.py — PURPOSE
-======================
-The pinned native arithmetic. Every exactness claim in this package means "the same ids as THIS scorer with THIS tie rule",
+The pinned native arithmetic. Every exactness claim in this package means "the same ids as this scorer with this tie rule",
 never "the same as any other implementation of the same formula".
 
     native score   products that are exact in `acc`, added in a fixed pairwise tree, then rounded to `out`

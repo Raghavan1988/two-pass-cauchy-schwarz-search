@@ -1,27 +1,26 @@
 """
-tpc/bench/indexer_turned.py — PURPOSE
-=====================================
-Work study on CAPTURED indexer tensors (tpc/bench/indexer_capture.py): does a two-pass indexer skip native scores on the rows a
-real model scores, and does a first pass in turned axes with unequal bits (tpc/indexer/turned.py) read fewer bytes than the plain
-low-bit first pass (tpc/indexer/search.py)? Three readings, in this order:
+Work study on captured indexer tensors (tpc/bench/indexer_capture.py): does a two-pass indexer skip native scores on the rows a
+real model scores, and does a first pass in turned axes (rotated axes fitted to sample queries or keys) with unequal bits per
+group (tpc/indexer/turned.py) read fewer bytes than the plain low-bit first pass (tpc/indexer/search.py)? Three readings, in
+this order:
 
   1. plain      the plain first pass at a few bit widths and group sizes: share of the visible keys that still need a native
                 score, and modelled bytes against a native scan
-  2. spectrum   how much of the length of queries and keys lies in their strongest directions: what turning the axes could use
+  2. spectrum   how much of the length of queries and keys lies in their strongest directions: this is what turned axes can use
   3. turned     the first pass in other axes (stored dimensions reordered, or principal directions of queries or keys) with
-                bits handed out per group, at several average widths; the same counts and bytes
+                bits allocated per group, at several average widths; the same counts and bytes
 
 Every search is compared with the full native scan of the same row (the gate: identical id sets, every row). The native scorer is
 the FP64 reference of tpc/indexer/reference.py, not the model's own FP32 sum: `capture` records say on how many rows the two
 select different blocks, and whether those differences lie inside the rounding of the model's own scores.
 
-Axes and bit plans are fitted on the FIRST document of the capture (its `q_fit` queries and its keys, per layer) and every other
+Axes and bit plans are fitted on the first document of the capture (its `q_fit` queries and its keys, per layer) and every other
 document is searched. With `--fit same` they are also fitted on the searched document's own `q_fit` and keys, which a server
 could only do by refitting per request: read it as an upper bound. A row's bytes are
 
     visible keys x first-pass bytes per key  +  bytes read once per query (the matrix)  +  keys scored natively x native bytes
 
-against  visible keys x native bytes  for the scan. There is NO indexer kernel: this counts work and models bytes, not time.
+against  visible keys x native bytes  for the scan. There is no indexer kernel: this counts work and models bytes, not time.
 
     python -m tpc.bench.indexer_turned run --captures cache/qsa/<name> [--rows 96] [--plain 4:32,6:32,6:32:16] [--axes identity,sorted,queries,keys,product]
             [--groups 16,32] [--avg 3,4,5,6] [--floors 0,3] [--fit other,same] [--configs joint+rescore] [--device cuda]
@@ -37,14 +36,9 @@ import time
 from collections import defaultdict
 
 from tpc.bench.common import RESULTS, append, environment, quantiles, run_id
+from tpc.bench.indexer import CONFIGS
 
 OUT = RESULTS / "indexer_turned.jsonl"
-CONFIGS = {
-    "independent+rescore": dict(method="seeded", bound="independent"),
-    "joint+certified": dict(method="interval", bound="joint"),
-    "joint-on-undecided": dict(method="interval", bound="joint", joint_on="undecided"),
-    "joint+rescore": dict(method="seeded", bound="joint", joint_on="undecided"),
-}
 TOPS = (8, 16, 32, 64)
 NEAR = 1e-5                                                           # relative: inside the rounding of an FP32 sum of 4 x 128 products
 
@@ -87,8 +81,6 @@ def against_model(c, ref, dev) -> dict:
 
 
 def one(idx, q, w, k, valid, ref, native_bytes: float, cfg: str, rows: int) -> dict:
-    import torch
-
     from tpc.indexer.search import as_set
 
     t0 = time.perf_counter()
@@ -183,7 +175,7 @@ def run(a) -> int:
                         continue                                      # already the same document
                     for axes, g, avg, floor in turned:
                         v = fit_axes(axes, fq, fk, g)
-                        v = None if v is None else v.float().double()                 # FP32 entries: any matrix is allowed, this one is half the bytes
+                        v = None if v is None else v.float().double()                 # FP32 entries: the certificate holds for any matrix, and FP32 halves its bytes
                         bits = plan(fq, fk, v, g, avg, floor)
                         show("turned", axes, g, bits, avg, "same" if (fit == "same" or doc == fit_doc) else "other", TurnedIndexerIndex(keys, v, bits, g), floor)
                 print(f"layer {layer}, document {doc}: done ({len(q)} rows, {len(keys)} blocks)", flush=True)
@@ -208,16 +200,20 @@ def report(rid: str | None, by_layer: bool = False) -> None:
     docs = list(dict.fromkeys(r["doc"] for r in work))
     print(f"\n{rid}  {r0['model']}  data: {r0['data'].upper()}  layers {sorted({r['layer'] for r in work})}  axes and bits from {r0['fit_doc']}, searched {docs}")
     cap = [r for r in rows if r["record"] == "capture"]
-    print(f"capture: {sum(r['rows'] for r in cap)} rows in {len(cap)} files, capture gate PASS in all. Against the blocks the model chose "
+    passed = sum(bool(r["capture_gate"]["pass"]) for r in cap)
+    print(f"capture: {sum(r['rows'] for r in cap)} rows in {len(cap)} files, capture gate PASS in {passed} of {len(cap)}. Against the blocks the model chose "
           f"({sum(r['rows_compared_with_the_model'] for r in cap)} rows): the FP64 native scan selects a different set on "
           f"{sum(r['rows_native_set_differs_from_the_model'] for r in cap)} rows, on {sum(r['rows_differing_beyond_fp32_rounding'] for r in cap)} by more than "
           f"FP32 rounding of the model's own scores.")
     spec = [r for r in rows if r["record"] == "spectrum"]
     if spec:
         mean = lambda f: sum(f(r) for r in spec) / len(spec)                                      # noqa: E731
-        print("\nspectrum (mean over layers and documents; 128 directions, so an even spread would put 6%, 12%, 25%, 50% in the top 8, 16, 32, 64)")
+        dim = spec[0]["dim"]
+        tops = [t for t in TOPS if all(f"top{t}" in r[name] for r in spec for name in ("queries", "keys"))]
+        print(f"\nspectrum (mean over layers and documents; {dim} directions, so an even spread would put "
+              f"{', '.join(f'{t / dim:.0%}' for t in tops)} in the top {', '.join(map(str, tops))})")
         for name in ("queries", "keys"):
-            print(f"  {name:<8} " + "  ".join(f"top {t}: {mean(lambda r: r[name][f'top{t}']):5.1%}" for t in TOPS)
+            print(f"  {name:<8} " + "  ".join(f"top {t}: {mean(lambda r: r[name][f'top{t}']):5.1%}" for t in tops)
                   + f"   90% in {mean(lambda r: r[name]['dims_for_90']):.0f} directions, 99% in {mean(lambda r: r[name]['dims_for_99']):.0f}")
         print(f"  from the fit document's top 32 directions: {mean(lambda r: r['test_queries_inside_fit_query_top32']):.1%} of the searched document's query length "
               f"(query axes), {mean(lambda r: r['test_keys_inside_fit_key_top32']):.1%} of its key length (key axes); "
@@ -246,18 +242,16 @@ def report(rid: str | None, by_layer: bool = False) -> None:
     def label(key) -> str:
         family, axes, group, level, _, _, extra = key
         if family == "plain":
-            return f"plain {level} bits, groups of {group}" + (f", radius per {extra}" if extra != group else "")
+            return f"plain {level} bits, groups of {group}" + (f", error radius per {extra}" if extra != group else "")
         return f"{axes}, groups of {group}, {level:g} bits" + (f", at least {extra}" if extra else "")
 
     octs = sorted({octave(v) for r in work for v in r["visible"]})
     print(f"\n{'first pass':<44}{'fit':<7}{'configuration':<17}{'exact':>11}{'bits':>6}{'row B':>7}{'native p50':>11}{'p95':>7}{'bytes':>8}   bytes by visible blocks "
           + " ".join(f"{o // 1024}K+" if o >= 1024 else f"{o}+" for o in octs))
-    table = []
     for key, rs in groups.items():
         t, share, n = total(rs)
         q = quantiles(share, (0.5, 0.95))
         fit, cfg, name = key[4], key[5], label(key)
-        table.append((t, key))
         print(f"{name:<44}{fit or '':<7}{cfg:<17}{sum(r['exact_rows'] for r in rs):>5}/{sum(r['rows'] for r in rs):<5}{sum(r['bits_mean'] for r in rs) / len(rs):>6.2f}"
               f"{sum(r['row_bytes'] for r in rs) / len(rs):>7.1f}{q['p50']:>11.1%}{q['p95']:>7.1%}{t:>7.3f}x   "
               + " ".join(f"{total(rs, None, o, 2 * o)[0]:5.3f}" for o in octs))
@@ -290,23 +284,23 @@ def report(rid: str | None, by_layer: bool = False) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--captures", help="directory with captures.json and the capture files")
     p.add_argument("--rows", type=int, default=96, help="test rows per file, evenly taken")
     p.add_argument("--layers", default="", help="only these layers, comma separated")
-    p.add_argument("--plain", default="4:32,5:32,6:32,7:32,8:32,4:16,5:16,6:16,6:64,6:32:16,6:64:16", help="bits:group[:radius group] of the plain first passes")
-    p.add_argument("--axes", default="identity,sorted,queries,keys,product")
-    p.add_argument("--groups", default="16,32")
-    p.add_argument("--avg", default="3,4,5,6")
+    p.add_argument("--plain", default="4:32,5:32,6:32,7:32,8:32,4:16,5:16,6:16,6:64,6:32:16,6:64:16", help="plain first passes as bits:group[:g], comma separated; g = dimensions per error radius of the bound (default: the group)")
+    p.add_argument("--axes", default="identity,sorted,queries,keys,product", help="axes of the turned first pass (fit_axes in tpc/indexer/turned.py), comma separated")
+    p.add_argument("--groups", default="16,32", help="dimensions per group of the turned first pass, comma separated")
+    p.add_argument("--avg", default="3,4,5,6", help="average bits per stored value of a bit plan, comma separated")
     p.add_argument("--floors", default="0,3", help="the fewest bits a group may get in a bit plan; 0 lets a group go unstored")
     p.add_argument("--verbose", action="store_true", help="one line per setting, layer and document")
     p.add_argument("--fit", default="other", help="other, same, or other,same")
-    p.add_argument("--configs", default="joint+rescore")
-    p.add_argument("--screen-rows", type=int, default=4, help="query rows screened at a time")
+    p.add_argument("--configs", default="joint+rescore", help=f"search configurations, comma separated, from {','.join(CONFIGS)}")
+    p.add_argument("--screen-rows", type=int, default=4, help="query rows per first-pass batch (bounds memory)")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--run")
-    p.add_argument("--by-layer", action="store_true")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest run)")
+    p.add_argument("--by-layer", action="store_true", help="report: one more line per layer under every setting")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.run, a.by_layer)

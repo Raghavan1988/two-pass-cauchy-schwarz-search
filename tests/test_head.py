@@ -47,7 +47,7 @@ def test_stored_norms_also_cover_the_screen_rounding_allowance(head):
 
 
 def survivors_and_winner(head, x):
-    """The certificate in plain PyTorch, as the five launches apply it: which 16-token blocks are rescored, and where the winner is."""
+    """The certificate in plain PyTorch, as the kernel's five launches apply it: which 16-token blocks are rescored, and where the winner is."""
     n, k = head.w.shape
     g = k // GROUP
     f = x.float()
@@ -96,7 +96,7 @@ def test_the_tensor_core_factor_covers_what_tf32_drops(head):
     tf32 = (norms.view(torch.int32) & ~0x1FFF).view(torch.float32)
     e = head.e.float()
     exact = norms.double() @ e.double().t()
-    assert not ((tf32 @ e.t()).double() >= exact).all()               # without the factor the bound IS understated
+    assert not ((tf32 @ e.t()).double() >= exact).all()               # without the factor the bound is understated
     assert ((tf32 @ e.t()).double() * BOUND_UP >= exact).all()
     assert (1 - 2.0**-10) * (1 - 64 * 2.0**-24) * BOUND_UP > 1
 

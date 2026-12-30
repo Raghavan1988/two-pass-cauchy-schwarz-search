@@ -1,11 +1,9 @@
 """
-tpc/quantize.py — PURPOSE
-=========================
 The low-bit copy read by the first pass, and the numbers the bound needs about what the copy lost.
 
     codes    symmetric integers in [-top, top], top = 2^(bits-1) - 1
     scale    one FP16 scale per `group` values, best of a few clip ratios by squared error
-    radius   ||w - w_hat||_2 per `bound_group` values, from the scales AS STORED, rounded up
+    radius   ||w - w_hat||_2 per `bound_group` values, from the scales as stored, rounded up
     wnorm    ||w||_2 and hnorm = ||w_hat||_2 per row, rounded up: they size the floating-point slack
 
 A poor copy makes the radius larger and the search slower. It cannot make the answer wrong, because the radius is measured
@@ -50,6 +48,8 @@ class Proxy:
 
 
 def quantize(w: torch.Tensor, bits: int = 4, group: int = 128, bound_group: int | None = None, rows: int = 16384) -> Proxy:
+    """w [N, K] -> its low-bit copy: `bits`-bit codes, one FP16 scale per `group` values, one error radius per `bound_group`
+    values (default: the group). `rows` rows are converted at a time."""
     n, k = w.shape
     bound_group = bound_group or group
     if not 2 <= bits <= 8:
@@ -60,7 +60,7 @@ def quantize(w: torch.Tensor, bits: int = 4, group: int = 128, bound_group: int 
     qs, ss, rs, wn, hn = [], [], [], [], []
     for part in w.split(rows):                                        # keeps the FP64 temporaries small
         f = part.double().reshape(len(part), k // group, group)
-        peak = f.abs().amax(-1, keepdim=True).clamp_min(1e-6)
+        peak = f.abs().amax(-1, keepdim=True).clamp_min(1e-6)          # an all-zero group: any scale will do, its codes are 0
         best_q = best_s = best_e = None
         for clip in CLIPS:
             s = (peak * clip / top).to(torch.float16).double().clamp_min(TINY_SCALE)

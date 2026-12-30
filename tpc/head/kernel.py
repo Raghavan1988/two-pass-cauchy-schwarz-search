@@ -1,9 +1,8 @@
 """
-tpc/head/kernel.py — PURPOSE
-============================
 The two-pass greedy output head as five Triton GPU kernels: returns the token the BF16 head would pick, reading int4 weights
-for almost everything. This is the fast implementation of the k = 1 case of tpc/linear.py. It was developed and validated in
-the earlier output-head project and is carried over unchanged apart from names.
+for almost everything. This is the fast implementation of the k = 1 case of tpc/linear.py. The kernel was first written for an
+earlier project that is not public; its gate (tpc/bench/head_check.py) and its adversarial suite
+(tpc/bench/head_adversarial.py) are in this repository.
 
     screen  s_i = x . Q_i          int4 weights, one FP16 scale per 128; all tokens
     bound   |x . W_i - s_i| <= sum_g (||W_ig - Q_ig|| + ROUND * scale_ig) * ||x16_g||       (Cauchy-Schwarz per 128 dimensions,
@@ -14,13 +13,13 @@ the earlier output-head project and is carried over unchanged apart from names.
 So the result does not depend on a top-K guess and needs no fallback: a token is skipped only if the bound rules it out. Logits
 are never written. Ties after BF16 rounding go to the lowest index.
 
-NATIVE SCORER. "Exact" here means: the same token as `head(x, prune=False)`, which rescores every block with the same
+Native scorer. "Exact" here means: the same token as `head(x, prune=False)`, which rescores every block with the same
 arithmetic (FP32 sums in the rescore kernel's order, rounded to BF16, lowest index on ties). tpc/linear.py pins a different
 summation order, and a stock `F.linear` a third one; at a BF16 rounding boundary the three can disagree by one step. Those
 differences are counted by the checks, never hidden.
 
 What the bound covers, term by term (tpc/bench/head_adversarial.py attacks each one):
-  quantization   W - Q, with Q built from the scales as stored in FP16; error norms are rounded UP into uint8.
+  quantization   W - Q, with Q built from the scales as stored in FP16; error norms are rounded up into uint8.
   ROUND          rounding inside the screen. Per group, with u = 2^-24 and everything in units of scale * ||x16_g||_1:
                  16 * (4 tensor-core dots of 32 exact products, each add off by at most one ulp = 2u, |v| < 1.9375: 31 * 2 * 1.9375,
                  plus 3 adds of the partial dots: 3 * 1.9375) + 24 * (127 for the FP32 sum of x, 1 for the product) + about 20 for
@@ -31,7 +30,8 @@ What the bound covers, term by term (tpc/bench/head_adversarial.py attacks each 
   floor          the seed and the rescore add the same K products in different orders, so each can be K u * ||x|| * ||w|| away from the
                  true score and they can round to different BF16 values. The seed therefore gives up SLACK * ||x|| * ||w_seed|| before it
                  rounds: its floor is never above what the rescore will find. (Without this, a head whose weights are exact in int4
-                 lost 5 ties in 1.5 million rows in the earlier project.)
+                 loses ties at a BF16 rounding midpoint: 1,331 of 98,304 such rows in headadv-20261228-205029-92a38d, where
+                 tpc/bench/head_adversarial.py runs the case as a mutant.)
   BOUND_UP       the bound's dot product runs on tensor cores in TF32, which keeps 11 significant bits of each operand: a norm
                  changes by less than 2^-10 of its value, whether TF32 truncates or rounds. The uint8 error norms are exact and
                  every term is >= 0, so the sum is at least (1 - 2^-10) of the true one, minus at most 32 ulps for the 32 FP32
@@ -44,8 +44,9 @@ or too large for an FP16 scale).
 int4 unpacking: nibble u = q + 8 is OR-ed into FP16 mantissa bits, giving v = 1 + u/16 without an int -> float conversion. Then
 q = 16 v - 24, so  x . q = 16 (x . v) - 24 sum(x),  and sum(x) per group is computed once per row.
 
-Limits: K a multiple of 128 and below 4096, N a multiple of 16 and at most 262,144, BF16 weights and inputs, one GPU.
-The constants ROUND, SLACK and BOUND_UP are part of the proof. Do not loosen them to prune more.
+Limits: K a multiple of 128 and below 4096, N a multiple of 16 and at most 4096 * block_n (262,144 at the default block_n of
+64, 1,048,576 at 256), BF16 weights and inputs, one GPU.
+ROUND, SLACK and BOUND_UP are part of the proof: a smaller value needs a new derivation and a passing adversarial suite.
 
 `pack()` is pure PyTorch and runs on the CPU too (tests/test_head.py).
 """
@@ -71,7 +72,7 @@ class Head:
     q: object                     # [T, G, BN, 32] int16, four nibbles each: element j of a group holds k = j, j+32, j+64, j+96
     s: object                     # [T, G, BN]     fp16 scale. T tiles of BN tokens; tile-major order means each loop step of the
                                   #                screen reads one contiguous block instead of BN scattered pieces
-    e: object                     # [N, 32]       uint8 error norms per group; column G holds ||w|| (rounded up)
+    e: object                     # [T * BN, 32]  uint8 error norms per group, rows padded to whole tiles; column G holds ||w|| (rounded up)
     e_unit: object                # [32]          fp32 value of one uint8 step per column
 
 
@@ -121,7 +122,7 @@ def pack(w, block_n: int = 64) -> Head:
 
 
 def unpack(h: Head):
-    """Dequantized weights in FP32 (tests only)."""
+    """Dequantized weights in FP32 (for tests and tpc/bench/head_adversarial.py)."""
     import torch
 
     n, k = h.w.shape
@@ -160,7 +161,7 @@ def _kernels():
             total += tl.sum(f * f, axis=0)
             tl.store(sum_ptr + m * G + g, tl.sum(c, axis=0))
             tl.store(norm_ptr + m * 32 + g, tl.sqrt(tl.sum(c * c, axis=0)) * 1.0001 * tl.load(unit_ptr + g))
-        # + TINY inside the roots: squares below 1e-38 underflow, so a sum of them can read as zero
+        # 1e-30 inside the roots: squares below 1e-38 underflow, so a sum of them can read as zero
         tl.store(norm_ptr + m * 32 + G, (tl.sqrt(total + 1.0e-30) * SLACK + tl.sqrt(lost + 1.0e-30) * 1.0001) * tl.load(unit_ptr + G))
         for g in range(G + 1, 32):
             tl.store(norm_ptr + m * 32 + g, 0.0)
@@ -222,7 +223,7 @@ def _kernels():
         m = tl.program_id(0)
         c = tl.program_id(1)
         subs = c * CHUNK + tl.arange(0, CHUNK)
-        # skipped only if PROVABLY below the floor: a NaN bound or floor compares false and the block is rescored
+        # skipped only if provably below the floor: a NaN bound or floor compares false and the block is rescored
         below = tl.load(ub_ptr + m * SUBS + subs, mask=subs < SUBS, other=0.0) < tl.load(floor_ptr + m)
         hit = tl.where(below, 0, 1) * (subs < SUBS).to(tl.int32)
         count = tl.sum(hit, axis=0)
@@ -263,7 +264,11 @@ def _kernels():
 
 
 class TwoPassHead:
-    """Reusable buffers + the five launches. `block_n` (64 or 128) and `chunk` are the only tunables."""
+    """
+    Reusable buffers and the five launches. Two tunables: `block_n`, the tokens per tile of the screen (a multiple of 16, with
+    N <= 4096 * block_n; 64, 128 and 256 in the recorded runs), and `chunk`, the 16-token blocks one program of the rescore
+    kernel handles.
+    """
 
     def __init__(self, w, max_m: int = 16, block_n: int = 64, chunk: int = 32, num_warps: int = 4):
         import torch
@@ -294,7 +299,7 @@ class TwoPassHead:
 
     def __call__(self, x, prune: bool = True):
         """
-        x: bf16 [M, K]. Returns int32 [M] token ids (a view of an internal buffer) ; self.score holds the BF16 scores.
+        x: bf16 [M, K]. Returns int32 [M] token ids (a view of an internal buffer); self.score holds the BF16 scores.
         prune=False rescores every block with the same arithmetic: the reference the tests compare against.
         """
         import torch

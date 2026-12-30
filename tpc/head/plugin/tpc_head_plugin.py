@@ -1,15 +1,15 @@
 """
-tpc/head/plugin/tpc_head_plugin.py — PURPOSE
-============================================
 Runs the two-pass output head (tpc/head/kernel.py) inside vLLM 0.35.0 through vLLM's own plugin mechanism; no vLLM file is
 edited. vLLM finds the plugin when this folder is on PYTHONPATH (the .dist-info folder declares the entry point), and it does
 nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
 
-  TPC_HEAD=1 (or two-pass)   the two-pass head: the same token as vLLM's own head on every checked step so far
+  TPC_HEAD=1 (or two-pass)   the two-pass head: the token of the kernel's own pinned scorer. vLLM's matmul head adds in another
+                             order and can round a near-tie the other way; verify runs count such tokens and replay each one
+                             (docs/METHOD.md, "The serving gate")
   TPC_HEAD=two-pass-target   the same, but a draft model (speculative decoding) keeps vLLM's own head: separates the two effects
-  TPC_HEAD=marlin-int4       COMPARISON ARM, NOT EXACT: vLLM's Marlin INT4 GEMM over a round-to-nearest 4-bit copy of the head
+  TPC_HEAD=marlin-int4       comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest 4-bit copy of the head
                              (groups of 128, no calibration), then argmax. It may pick another token
-  TPC_HEAD=marlin-int4-gptq  COMPARISON ARM, NOT EXACT: the same kernel and layout over a CALIBRATED 4-bit copy (GPTQ on captured
+  TPC_HEAD=marlin-int4-gptq  comparison arm, not exact: the same kernel and layout over a calibrated 4-bit copy (GPTQ on captured
                              hidden states, built by tpc/bench/int4_gptq.py). TPC_HEAD_INT4=<file> names the copy. The plugin
                              refuses a copy whose scales are not those of the served weights
   TPC_HEAD=bf16              COMPARISON ARM: the plain BF16 matmul and argmax through the same short cut past vLLM's sampler,
@@ -19,10 +19,10 @@ Only the last step of decoding changes: hidden states -> token. It is used when 
 temperature 0 and no logprobs, penalties, grammar, masks or sharding. Any other batch takes vLLM's normal path, untouched.
 
 Speculative decoding with a draft model (--speculative-config {"method":"draft_model",...}), greedy on both sides:
-  verification   the target's head is asked for one argmax per draft token and one more (METHOD.md, "Speculative verification").
+  verification   the target's head is asked for one argmax per draft token and one more (tpc/spec.py).
                  The kernel gives all of them in one call; `accept` then applies vLLM's greedy rule: keep draft tokens while each
                  equals the target's argmax, and emit the target's argmax at the first that does not
-  drafting       the draft model's own head is a second two-pass head over ITS weights (DraftModelSpeculator.sample_draft).
+  drafting       the draft model's own head is a second two-pass head over its weights (DraftModelSpeculator.sample_draft).
                  A draft token is only a proposal: a different one can change how many are accepted, never the output
 Not handled, and left to vLLM: probabilistic drafting or rejection, block and FLy verification, watermarking, adaptive
 verification, an acceptance estimator.
@@ -36,7 +36,7 @@ TPC_HEAD_STATS=<file.json>   how many steps used the head and how many fell back
                              therefore ends with one request that is not greedy (tpc/e2e/client.py: close_out): the counts
                              in the file are then final, and no file is written inside the timed steps for it
 TPC_HEAD_VERIFY=1            also run vLLM's own head on every step and count different tokens (never for timed runs). The
-                             stats file is then rewritten after EVERY step, so its counts are complete: verify_rows tokens
+                             stats file is then rewritten after every step, so its counts are complete: verify_rows tokens
                              were compared and verify_mismatches of them differ. With draft tokens, vLLM's own rejection
                              sampler also runs: spec_struct_mismatches counts steps where its accepted tokens are not what
                              `accept` gives for vLLM's argmaxes (must be 0), and the draft head's tokens are compared with
@@ -50,11 +50,11 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-VLLM = "0.35.0"                   # the plugin replaces two methods of an internal class: checked against this version only
-MAX_M = 64
+VLLM = "0.35.0"                   # the plugin replaces four methods of two internal classes: checked against this version only
+MAX_M = 64                        # rows per step the head's buffers hold; a larger step takes vLLM's own path
 EVERY = 200                       # steps between writes of the stats file in a timed run
 MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
-CASES = 64                        # mismatching steps kept for offline replay, at most
+CASES = 64                        # differing tokens saved for offline replay; no more are added once this many are held
 
 
 class Baseline:
@@ -81,7 +81,7 @@ class Baseline:
                 raise RuntimeError(f"TPC_HEAD=marlin-int4-gptq needs TPC_HEAD_INT4=<file from tpc.bench.int4_gptq>; got {path!r}")
             d = torch.load(path, map_location="cpu")
             g = w.reshape(n, k // 128, 128)
-            s = torch.maximum((g.amax(-1) / 7).abs(), (g.amin(-1) / -8).abs())             # the scales of THESE weights, vLLM's rule
+            s = torch.maximum((g.amax(-1) / 7).abs(), (g.amin(-1) / -8).abs())             # the scales of these weights, vLLM's rule
             if tuple(d["q"].shape) != (n, k) or not torch.equal(d["s"].to(s), s):
                 raise RuntimeError(f"{path} is not a 4-bit copy of the served head: shape or scales differ")
             q4 = marlin_weights((d["q"].t().int() + 8).contiguous(), k, n, 4, get_weight_perm(4)).to(w.device)      # uint4b8: level + 8
@@ -130,6 +130,7 @@ def accept(tokens, cu_num_logits, draft_sampled, width: int):
 
 
 def eligible(runner, hidden_states, batch, grammar) -> bool:
+    """True if the head may take this step: a head is loaded, and every request is plain greedy with nothing applied to the logits."""
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     s, head = runner.sampler, runner._head
@@ -137,7 +138,8 @@ def eligible(runner, hidden_states, batch, grammar) -> bool:
         return False
     if (grammar is not None or runner.batch_sharder is not None or runner.masked_token_ids is not None or type(s) is not Sampler
             or batch.num_reqs == 0 or batch.num_reqs > MAX_M
-            or (batch.logits_indices.shape[0] != batch.num_reqs if batch.num_draft_tokens == 0 else not spec_ok(runner, batch)) or s.trace_replay_state is not None or s.compute_nans or s.return_sampling_mask):
+            or (batch.logits_indices.shape[0] != batch.num_reqs if batch.num_draft_tokens == 0 else not spec_ok(runner, batch))
+            or s.trace_replay_state is not None or s.compute_nans or s.return_sampling_mask):
         return False
     idx = batch.idx_mapping_np
     return bool((s.sampling_states.temperature.np[idx] == 0.0).all() and not s.needs_logits_processing[idx].any()
@@ -145,6 +147,7 @@ def eligible(runner, hidden_states, batch, grammar) -> bool:
 
 
 def register() -> None:
+    """vLLM's plugin entry point (entry_points.txt). Does nothing unless TPC_HEAD is set; otherwise it patches the model runner."""
     asked = os.environ.get("TPC_HEAD", "")
     if asked in ("", "0"):
         return

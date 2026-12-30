@@ -1,6 +1,4 @@
 """
-tpc/bench/energy.py — PURPOSE
-=============================
 GPU energy per unit of work, from runs that are already recorded. No GPU, no new record: every number printed here is
 arithmetic on fields of results/e2e.jsonl (and the copies under results/cloud/), so it can be recomputed by hand.
 
@@ -9,7 +7,7 @@ arithmetic on fields of results/e2e.jsonl (and the copies under results/cloud/),
     joules per output token  energy / output_tokens
     joules per correct answer  energy / correct
 
-What it is NOT: the wall socket. It is the GPU alone as NVML reports it (no CPU, memory, fans, power supply losses), and NVML's
+What it is not: the wall socket. It is the GPU alone as NVML reports it (no CPU, memory, fans, power supply losses), and NVML's
 power reading is itself only good to a few percent. tpc.bench.power_check compares it with the GPU's energy counter.
 Only timed runs count: valid, not a verify run, on mains for every sample. Kernel benchmarks print their own energy column
 (tpc.bench.turned report, tpc.bench.faiss_cmp report).
@@ -69,7 +67,7 @@ def report(a) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("report",))
     p.add_argument("--series")
     p.add_argument("--files", help="comma-separated record files (default: results/e2e.jsonl and results/cloud/*/e2e.jsonl)")

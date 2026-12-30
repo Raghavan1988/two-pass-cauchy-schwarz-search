@@ -1,4 +1,4 @@
-"""CPU checks of the search in turned axes: the interval encloses the native score for ANY matrix V, and the search is exact."""
+"""CPU checks of the search in turned axes: the interval encloses the native score for any matrix V, and the search is exact."""
 import pytest
 import torch
 
@@ -122,10 +122,10 @@ def test_each_term_of_the_bound_is_needed():
     idx.radius = torch.zeros_like(full)                              # without what the copy lost
     assert not enclosed(idx, hard)
     idx.radius = full
-    skew = RotatedIndex(w, matrices(fit, w.shape[1])["singular"], 0, group=64)       # V u = 0: everything rests on the residual term
-    assert enclosed(skew, x)
-    skew.resid = torch.zeros_like(skew.resid)
-    assert not enclosed(skew, x)
+    singular = RotatedIndex(w, matrices(fit, w.shape[1])["singular"], 0, group=64)   # V = 0: everything rests on the residual term
+    assert enclosed(singular, x)
+    singular.resid = torch.zeros_like(singular.resid)
+    assert not enclosed(singular, x)
 
 
 def test_a_search_without_the_error_norms_does_lose_winners():
@@ -166,7 +166,7 @@ def test_allocation_respects_the_budget_and_the_levels():
 def test_shapes_and_values_that_do_not_fit_are_refused():
     w, x, fit = data()
     with pytest.raises(ValueError):
-        RotatedIndex(w, None, [4, 4, 4], group=64)                   # one group has no number of bits
+        RotatedIndex(w, None, [4, 4, 4], group=64)                   # three bit widths for four groups
     with pytest.raises(ValueError):
         RotatedIndex(w, None, 1, group=64)
     with pytest.raises(ValueError):

@@ -1,5 +1,5 @@
 """CPU checks of the indexer search with its first pass in turned axes (tpc/indexer/turned.py): the interval encloses the native
-score for ANY matrix V and any bit plan, under all three bounds, and the search returns the native top-k."""
+score for any matrix V and any bit plan, under all three bounds, and the search returns the native top-k."""
 import pytest
 import torch
 
@@ -22,7 +22,7 @@ G = 16
 
 
 def data(preset=QSA_S, n=500, m=6, seed=0):
-    """Keys, test queries, head weights, and OTHER queries to fit on; a few awkward keys: zeros, an outlier, exact copies."""
+    """Keys, test queries, head weights, and other queries to fit on; a few awkward keys: zeros, an outlier, exact copies."""
     raw, q, w = synthetic(preset, n, m + 40, seed=seed, structure=0.6, topics=8)
     keys = native_keys(raw, preset.key_format)[0]
     keys[3] = 0

@@ -12,7 +12,7 @@ PLUGIN = Path(__file__).resolve().parent.parent / "tpc" / "head" / "plugin" / "t
 
 
 def fake_vllm(monkeypatch, version):
-    """Just enough of vLLM 0.35.0 for register(): the modules it imports and the three methods it replaces."""
+    """Just enough of vLLM 0.35.0 for register(): the modules it imports and the four methods it replaces."""
     calls = []
 
     class GPUModelRunner:

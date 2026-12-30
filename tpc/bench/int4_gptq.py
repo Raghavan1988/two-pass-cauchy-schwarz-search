@@ -1,18 +1,16 @@
 """
-tpc/bench/int4_gptq.py — PURPOSE
-================================
-Builds a CALIBRATED 4-bit copy of an output head, as the fair baseline for the approximate Marlin INT4 arm of tpc/e2e/run.py.
+Builds a calibrated 4-bit copy of an output head, as the fair baseline for the approximate Marlin INT4 arm of tpc/e2e/run.py.
 
 The plain arm (`marlin-int4`) rounds every weight to the nearest of 16 levels. A calibrated copy also rounds, but after each
 column it pushes the rounding error onto the columns not yet rounded, weighted by how the hidden states actually use them, so
-that the SCORES x @ W.T change as little as possible (GPTQ: Frantar et al., arXiv 2210.17323). This is what published 4-bit
-checkpoints are made with. It is still approximate: the head it gives can pick another token.
+that the scores x @ W.T change as little as possible (GPTQ: Frantar et al., arXiv 2210.17323). Many published 4-bit checkpoints
+are made this way. It is still approximate: the head it gives can pick another token.
 
   layout      the same as the plain arm, so the same Marlin kernel reads it: signed 4 bits, groups of 128 input dimensions,
-              one scale per group and token, scales taken from the ORIGINAL weights exactly as vLLM's marlin_quantize does
+              one scale per group and token, scales taken from the original weights exactly as vLLM's marlin_quantize does
   calibration hidden states of the captured file whose question number is at or below the median (the same split as
               tpc/bench/head_bits.py). Nothing from the held-out traces is used
-  check       on the states of the OTHER questions: how often each 4-bit copy picks the BF16 head's token, and the mean
+  check       on the states of the other questions: how often each 4-bit copy picks the BF16 head's token, and the mean
               squared change of the scores. This is a float check of the copies, not the Marlin kernel
 
     python -m tpc.bench.int4_gptq --cache cache/states_qwen3-4b.pt --out cache/head_int4_gptq_qwen3-4b.pt
@@ -71,9 +69,9 @@ def gptq(w, s, x, damp: float = 0.01):
 def main() -> None:
     import torch
 
-    p = argparse.ArgumentParser()
-    p.add_argument("--cache", required=True)
-    p.add_argument("--out", required=True)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--cache", required=True, help="states file of tpc.bench.states: captured hidden states and the head weights")
+    p.add_argument("--out", required=True, help="where the 4-bit copy is written, for example cache/head_int4_gptq_qwen3-4b.pt")
     p.add_argument("--device", default="cuda")
     a = p.parse_args()
     d = torch.load(a.cache, map_location="cpu")

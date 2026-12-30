@@ -1,3 +1,7 @@
+"""Shared pytest set-up: tests marked `gpu` are skipped on a machine without a CUDA GPU.
+
+Run from the repository root: python -m pytest -q
+"""
 import pytest
 
 

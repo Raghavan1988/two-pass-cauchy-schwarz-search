@@ -1,10 +1,9 @@
 """
-tpc/bench/indexer_capture.py — PURPOSE
-======================================
-Records the tensors a learned sparse-attention indexer really scores, from a Qwen4 model with QSA layers run on a long document,
-in the format `python -m tpc.bench.indexer run --capture <file>` and `python -m tpc.bench.indexer_turned` read.
+Records the tensors a learned sparse-attention indexer really scores, from a Qwen4 model with QSA layers (Qwen's sparse
+attention: an indexer chooses the blocks of past tokens that attention reads) run on a long document, in the format
+`python -m tpc.bench.indexer run --capture <file>` and `python -m tpc.bench.indexer_turned` read.
 
-The model is only OBSERVED: nothing it computes is replaced. Each indexer (transformers >= 5.26, `Qwen4MoeTextQSAIndexer`) pools
+The model is only observed: nothing it computes is replaced. Each indexer (transformers >= 5.26, `Qwen4MoeTextQSAIndexer`) pools
 the keys of `compress_ratio` neighbouring tokens into one block key, scores every complete block a query can see as
 
     sum over heads of relu(q_h . key) / sqrt(d)        in FP32
@@ -16,9 +15,9 @@ positions of one causal sequence:
     keys          the block keys [N, d], read from the model's cache after the pass: a completed block's key is never rewritten
     model_blocks  the blocks the model chose, from the token indices its indexer returned
     model_scores  the model's own FP32 scores of that query, seen by wrapping `select_compression_indices` of the model's module
-    q_fit         a larger sample of query heads at OTHER positions, for fitting axes; never the positions of `q`
+    q_fit         a larger sample of query heads at other positions, for fitting axes; never the positions of `q`
 
-GATE, on every sampled row, printed as `GATE PASS` or `GATE FAIL` and stored in every file:
+The gate, on every sampled row, printed as `GATE PASS` or `GATE FAIL` and stored in every file:
     1. the chosen blocks are a top-k set of the model's own scores among the complete blocks the query can see (so the returned
        indices and the visibility rule were read correctly; a query that sees fewer than k blocks must have chosen all of them);
     2. relu(q . keys) summed over heads reproduces the model's own scores to FP32 rounding (so `q` and `keys` are the tensors
@@ -27,16 +26,22 @@ A capture whose gate fails is not evidence about the model.
 
 One file per indexed layer and document: {"q" [M, H, d], "w" ones [M, H], "keys" [N, d], "valid" [M, N], "topk", "model_blocks"
 [M, topk] (-1 pads), "model_scores" [M, N] FP32 (-inf where the query cannot see the block), "positions" [M], "q_fit" [F, H, d],
-"fit_positions" [F], "score_divisor", "native_bytes_per_dim", "layer", "name", "gate"}, in the model's dtype. Captured tensors go
-to cache/ or a cloud volume and are never committed or uploaded from this machine.
+"fit_positions" [F], "score_divisor", "native_bytes_per_dim", "layer", "name", "gate"}, in the model's dtype. Write captures under
+cache/ (git-ignored) or to a cloud volume: they are large and not part of the repository.
 
-Needs transformers >= 5.26 and accelerate, which the locked environment does not have: run it in an environment of its own
-(`.venv-qsa/` here, an image of its own on Modal). `--model tiny` and `--model mid` build RANDOM models of the same class without
-a download: `tiny` for the gate of this script on a CPU, `mid` (real layer sizes, few experts) to measure speed on a small GPU.
+Needs transformers >= 5.26 and accelerate. requirements.lock pins transformers 5.25.1 for vLLM 0.35.0, so the capture runs in an
+environment of its own (cloud/modal_jobs.py builds the same pins into an image of its own):
 
-    python -m tpc.bench.indexer_capture check                                   # the gate on a tiny random model, CPU
-    python -m tpc.bench.indexer_capture run --model Qwen/Qwen4-35B-A3B --out <dir> --tokens 131072 --docs 2 --device cuda
-    python -m tpc.bench.indexer_capture docs --model Qwen/Qwen4-35B-A3B --out <dir>   # only the tokenizer and the documents: no model
+    uv venv --python 3.12 .venv-qsa
+    uv pip install --python .venv-qsa/bin/python torch==2.14.0 transformers==5.27.1 accelerate==1.16.0 pytest
+
+`--model tiny` and `--model mid` build random models of the same class without a download: `tiny` for the gate of this script on
+a CPU, `mid` (real layer sizes, few experts) to measure speed on a small GPU. Qwen/Qwen4-35B-A3B itself needs a large GPU: the
+recorded capture peaked at 109.8 GiB on an H200 (results/cloud/modal-qsa-h200-20261229-195337/capture.log).
+
+    .venv-qsa/bin/python -m tpc.bench.indexer_capture check                                   # the gate on a tiny random model, CPU
+    .venv-qsa/bin/python -m tpc.bench.indexer_capture run --model Qwen/Qwen4-35B-A3B --out <dir> --tokens 131072 --docs 2 --device cuda
+    .venv-qsa/bin/python -m tpc.bench.indexer_capture docs --model Qwen/Qwen4-35B-A3B --out <dir>   # only the tokenizer and the documents: no model
 
 Documents: contexts of LongBench v2 (public, Apache-2.0), cut to `--tokens` with the question at the end, as plain text. The pass
 is a prefill in pieces of `--chunk` tokens, so the sampled queries are tokens of the document and, last, of the question.
@@ -227,8 +232,8 @@ def load(name: str, device: str, dtype):
         return random_model(name, device, dtype)
     cfg = transformers.AutoConfig.from_pretrained(name)
     cls = getattr(transformers, (cfg.architectures or ["AutoModelForMultimodalLM"])[0])
-    # use_kernels=False: plain PyTorch operations, no compiled kernels fetched from the Hub (on a GPU the library asks for them,
-    # and with the Hub switched off that request fails after the weights are loaded: attempt of 2026-12-29)
+    # use_kernels=False: plain PyTorch operations, no compiled kernels fetched from the Hub. On a GPU the library asks for them, and
+    # with the Hub switched off that request fails after the weights are loaded (results/cloud/modal-qsa-h200-20261229-195029/capture.log)
     model, info = cls.from_pretrained(name, dtype=dtype, device_map=device, output_loading_info=True, use_kernels=False)
     print(f"loaded {name} as {type(model).__name__} with transformers {transformers.__version__}: {len(info['missing_keys'])} missing, "
           f"{len(info['unexpected_keys'])} unexpected, {len(info['mismatched_keys'])} mismatched keys", flush=True)
@@ -269,7 +274,7 @@ def check(a) -> int:
     model = load(a.model, a.device, torch.float32 if a.device == "cpu" else torch.bfloat16)
     top, r = describe(model)
     g = torch.Generator().manual_seed(0)
-    total = {"rows": 0, "bad": 0, "diff": 0.0, "set": 0, "calls": 0}
+    total = {"rows": 0, "bad": 0}
     for tokens, chunk in ((384, 384), (640, 96), (811, 7), (300, 1)):
         test, fit = sample(tokens, top, r, 48, 64, small=24)
         cap = Capture(model, test, fit)
@@ -296,11 +301,12 @@ def documents(n: int, tok, tokens: int) -> list[tuple[str, list[int], str]]:
     out, seen = [], set()
     for again in (False, True):
         for r in rows:
+            # the last test is a cheap filter before tokenizing: under 3 characters per token wanted is taken to be too short
             if len(out) == n or r["_id"] in {x[0] for x in out} or (not again and r["domain"] in seen) or len(r["context"]) < 3 * tokens:
                 continue
             ask = tok(f"\n\nQuestion: {r['question']}\nA. {r['choice_A']}\nB. {r['choice_B']}\nC. {r['choice_C']}\nD. {r['choice_D']}\nAnswer:",
                       add_special_tokens=False)["input_ids"]
-            ctx = tok(r["context"][: 12 * tokens], add_special_tokens=False)["input_ids"]
+            ctx = tok(r["context"][: 12 * tokens], add_special_tokens=False)["input_ids"]     # no more than 12 characters per token wanted
             if len(ctx) + len(ask) < tokens:
                 continue
             seen.add(r["domain"])
@@ -408,20 +414,24 @@ def run(a) -> int:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("check", "run", "docs"))
-    p.add_argument("--model", default="tiny")
-    p.add_argument("--tokenizer")
-    p.add_argument("--out")
-    p.add_argument("--tokens", type=int, default=131072)
-    p.add_argument("--docs", type=int, default=2)
+    p.add_argument("--model", default="tiny", help="tiny or mid (random models, no download), or a Hugging Face repo id such as Qwen/Qwen4-35B-A3B")
+    p.add_argument("--tokenizer", help="tokenizer to use when the model's own does not load without remote code")
+    p.add_argument("--out", help="directory for the capture files and captures.json (run, docs)")
+    p.add_argument("--tokens", type=int, default=131072, help="tokens per document")
+    p.add_argument("--docs", type=int, default=2, help="number of documents")
     p.add_argument("--rows", type=int, default=96, help="test rows per layer and document")
-    p.add_argument("--fit-rows", type=int, default=2048)
-    p.add_argument("--chunk", type=int, default=512)
+    p.add_argument("--fit-rows", type=int, default=2048, help="query positions per document kept for fitting axes (never the test positions)")
+    p.add_argument("--chunk", type=int, default=512, help="tokens per forward call of the prefill")
     p.add_argument("--gate-tokens", type=int, default=4096, help="a short first pass with rows that see fewer blocks than the budget; 0 to skip")
     p.add_argument("--budget-min", type=float, default=1e9, help="documents are cut or skipped so that the run ends inside this many minutes")
     p.add_argument("--device", default="cpu")
     a = p.parse_args()
+    if a.cmd != "check" and not a.out:
+        p.error(f"{a.cmd} needs --out <directory>")
+    if a.cmd == "docs" and a.model in RANDOM:
+        p.error("docs needs a model with a tokenizer (--model <repo id>): the random models use random tokens")
     sys.exit(check(a) if a.cmd == "check" else run(a))
 
 

@@ -1,6 +1,4 @@
 """
-tpc/spec.py — PURPOSE
-=====================
 Greedy speculative decoding, verification step. A draft proposes n tokens; the target model runs once over them and accepts
 draft token i only if it equals the target's own argmax at position i. The first rejected position is replaced by the
 target's argmax, and one bonus token follows a fully accepted draft. So the target's output head is asked for n + 1 argmaxes
@@ -9,7 +7,10 @@ in one step, and only those matter: exactly the two-pass search at batch n + 1.
 What the draft adds is a free seed. Scoring the draft token natively gives a floor before any leader is known:
     draft right (the usual case)   the floor is the true maximum, so the bound rules out the most it can
     draft wrong                    the floor is merely lower; more rows are re-scored and the answer is still exact
-`leaders=False` uses the draft as the ONLY seed, which is what a kernel that skips its leader search would do.
+`leaders=False` uses the draft as the only seed, which is what a kernel that skips its leader search would do.
+
+Measured on captured hidden states, the draft seed saves nothing: the first pass already finds the right leader, and a wrong
+draft as the only seed leaves far more rows to re-score (docs/RESULTS.md, "Speculative decoding").
 
 The rows of one step share a single sweep over the low-bit weights, so verifying n + 1 positions costs far less than n + 1
 separate head calls. That is a property of the head kernel (tpc/head/kernel.py), measured by tpc/bench/spec.py.

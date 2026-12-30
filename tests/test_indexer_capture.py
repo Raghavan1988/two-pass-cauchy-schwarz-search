@@ -1,5 +1,11 @@
-"""The capture of indexer tensors (tpc/bench/indexer_capture.py) on a tiny random model of the class of Qwen4-35B-A3B. Needs
-transformers >= 5.26, which the locked environment does not have: there these tests are skipped. Run them in `.venv-qsa/`."""
+"""The capture of indexer tensors (tpc/bench/indexer_capture.py) on a tiny random model of the same class as Qwen4-35B-A3B. Needs
+transformers >= 5.26, which the locked environment does not have: there these tests are skipped. Run them in an environment of
+their own (the full pin list is QSA_PINS in cloud/modal_jobs.py):
+
+    uv venv --python 3.12 .venv-qsa
+    uv pip install --python .venv-qsa/bin/python torch==2.14.0 transformers==5.27.1 accelerate==1.16.0 pytest
+    .venv-qsa/bin/python -m pytest -q tests/test_indexer_capture.py
+"""
 from types import SimpleNamespace
 
 import pytest

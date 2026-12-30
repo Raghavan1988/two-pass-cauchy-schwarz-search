@@ -170,7 +170,8 @@ def test_kernel_prunes_on_data_with_a_few_strong_directions_and_not_with_a_usele
     few = float(good.cnt[:16].sum(1).float().mean())
     useless, plain = heads(w, torch.zeros(w.shape[1], w.shape[1]), 2)
     assert torch.equal(useless(x), plain(x, prune=False))
-    assert few < 0.5 * (len(w) // 16) <= float(useless.cnt[:16].sum(1).float().mean()) + 1e-6 or few < len(w) // 16
+    blocks = len(w) // 16
+    assert few < 0.5 * blocks <= float(useless.cnt[:16].sum(1).float().mean())      # a matrix of zeros rules nothing out
 
 
 @pytest.mark.gpu

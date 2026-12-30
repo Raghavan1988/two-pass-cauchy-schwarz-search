@@ -1,25 +1,23 @@
 """
-tpc/bench/head_bits.py — PURPOSE
-================================
 How few bits can the first pass of the output head use? A study of work, not of time.
 
 An approximate INT4 head reads 4 bits per weight and cannot go lower without changing more tokens. A certified first pass
 only has to rule candidates out, so it may use 2 or 3 bits and still return the BF16 token, provided the wider bound leaves
 few tokens to score natively. This module counts those tokens on captured hidden states, for several bit widths and group
 sizes, with the plain PyTorch search (tpc/linear.py). There is no kernel for anything but INT4 with groups of 128, so the
-output is tokens scored natively and a model of bytes read. It is NOT a latency.
+output is tokens scored natively and a model of bytes read. It is not a latency.
 
   gate     the search returns the token of the full native scan on every row, for every setting
   bytes    first-pass bytes per token in a packed layout (tpc/quantize.py: screen_bytes)
            + tokens scored natively x 2 bytes per weight; a second figure charges a whole 16-token block per such token,
            as the Triton kernel re-scores blocks
 
-`dims` asks a second question the same way: can the first pass skip DIMENSIONS instead? The head is rotated onto its principal
+`dims` asks a second question the same way: can the first pass skip dimensions instead? The head is rotated onto its principal
 axes (x . w is unchanged by a rotation), the first d' rotated dimensions are scored, and the rest is bounded by Cauchy-Schwarz
 over groups of 128. It is a feasibility probe in FP32 with the best floor a search could have, without rounding terms, so it
 flatters the idea: if even this leaves most tokens, a certified version cannot work.
 
-`energy` measures the premise of a tighter bound: Cauchy-Schwarz charges the full length of the hidden state x, but if a few
+`energy` (signal energy, not joules: for those see tpc/bench/energy.py) measures the premise of a tighter bound: Cauchy-Schwarz charges the full length of the hidden state x, but if a few
 fixed directions carry most of that length, the rounding error along them can be stored per token and added exactly, and only
 the rest of x needs a bound. The directions are fitted on the states of the first half of the questions and the share of
 length left over is measured on the states of the other half. CPU is enough.
@@ -31,22 +29,27 @@ group by group in the turned axes. The bound holds for every x; only its tightne
 states. The directions and the bit allocation come from the first half of the questions, the count from the other half.
 Like `dims` it is a feasibility probe in FP32 with the best floor a search could have and no rounding terms: a count of
 tokens left and a model of bytes, not a certified search and not a time. The turn costs one K x K product per row and step.
+The certified version of this probe is tpc/rotated.py (work study: tpc/bench/rotation.py), and tpc/head/turned.py is a kernel
+for one case of it (tpc/bench/turned.py).
 
 `cascade` adds a middle level for the rows where the coarse pass leaves many tokens: the tokens it leaves are scored with a
 4-bit copy in the same turned axes, and only what that leaves is read at full precision. It reports the tokens at each
 level, the share of rows with a long tail, and modelled bytes for one step: the rotation matrix, the coarse copy (read once
-for the whole batch), the 4-bit rows of every token that ANY row of the batch left (the rows of a batch are drawn from
+for the whole batch), the 4-bit rows of every token that any row of the batch left (the rows of a batch are drawn from
 different requests), and the native rows. The reference is the present head: 4 bits in the original axes, groups of 128.
 Same caveats as `rotate`.
 
     python -m tpc.bench.head_bits run --cache cache/states_qwen3-4b.pt [--rows 1024] [--bits 2,3,4] [--groups 32,64,128]
-    python -m tpc.bench.head_bits rotate --cache cache/states_qwen3-4b.pt [--rows 1024] [--groups 128,32] [--avg 2,2.5,3,3.5] [--device cpu]
-                                         [--bases original,turned,random]     # random: a rotation that knows nothing about the data
-    python -m tpc.bench.head_bits cascade --cache cache/states_qwen3-4b.pt [--rows 1024] [--groups 128,64] [--avg 2,2.5,3] [--device cpu]
+    python -m tpc.bench.head_bits rotate --cache cache/states_qwen3-4b.pt [--rows 1024] [--groups 32,64,128] [--avg 2,2.5,3,3.5] [--device cpu]
+                                         [--bases original,turned]            # also: random (a rotation that knows nothing about
+                                                                              # the data), blockN, blockrandN
+    python -m tpc.bench.head_bits cascade --cache cache/states_qwen3-4b.pt [--rows 1024] [--groups 32,64,128] [--avg 2,2.5,3,3.5] [--device cpu]
     python -m tpc.bench.head_bits turn --cache cache/states_qwen3-4b.pt --bases turned,block256,block128,block64   # GPU: time of the rotation alone
     python -m tpc.bench.head_bits energy --cache cache/states_qwen3-4b.pt [--ranks 1,2,4,8,16,32,64,128,256,512]
     python -m tpc.bench.head_bits dims --cache cache/states_qwen3-4b.pt [--rows 1024] [--keep 0.25,0.5,0.75]
-    python -m tpc.bench.head_bits report [--run <id>]
+    python -m tpc.bench.head_bits report [--run <id>]                       # re-prints a `run` record; the other sub-commands print as they go
+
+Values in brackets are the defaults.
 """
 from __future__ import annotations
 
@@ -172,7 +175,7 @@ def energy(a) -> int:
     print(f"cosine of a test state with the mean fitted state: mean {float(cos.mean()):.3f}, p5 {float(cos.quantile(0.05)):.3f}", flush=True)
     for r in [int(v) for v in a.ranks.split(",")]:
         v = vec[:, :r]
-        left = (test - (test @ v) @ v.T).norm(dim=1) / norm            # share of the LENGTH of x outside the r directions
+        left = (test - (test @ v) @ v.T).norm(dim=1) / norm            # share of the length of x outside the r directions
         top = fit.pow(2).mean(0).topk(r).indices                      # the plain alternative: the r coordinates with most energy
         keep = torch.ones(h.shape[1], dtype=torch.bool)
         keep[top] = False
@@ -187,6 +190,7 @@ def energy(a) -> int:
 
 
 BATCH = (1, 8, 16)                                                  # batch sizes of the byte model in `cascade`
+# LEVELS, _error and allocate are those of tpc/rotated.py, repeated here so that this module loads without torch
 LEVELS = (0, 2, 3, 4, 5, 6, 7, 8)                                   # bits a group may get; 0 = not stored, its whole length is the error
 
 
@@ -433,7 +437,7 @@ def turn(a) -> int:
         sample_x, sample_w = rest[:64].double(), d["w"][:4096].double()
         truth = sample_x @ sample_w.T
         fns, worst = {}, 0.0
-        for basis in a.bases:
+        for basis in [b for b in a.bases if b != "original"]:         # the original axes need no rotation: nothing to time
             vec = _basis(basis, fit, k)
             err = float(((sample_x @ vec.double()) @ (sample_w @ vec.double()).T - truth).abs().max() / truth.abs().max())
             worst = max(worst, err)
@@ -497,22 +501,22 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "dims", "energy", "rotate", "cascade", "turn", "report"))
     p.add_argument("--cache")
     p.add_argument("--rows", type=int, default=1024)
     p.add_argument("--bits", default="2,3,4")
     p.add_argument("--groups", default="32,64,128")
     p.add_argument("--keep", default="0.25,0.5,0.75", help="dims: shares of the rotated dimensions the first pass scores")
-    p.add_argument("--avg", default="2,2.5,3,3.5", help="rotate: average bits per weight to hand out")
-    p.add_argument("--device", default="cpu", help="rotate: cpu, or cuda when no other GPU job runs")
+    p.add_argument("--avg", default="2,2.5,3,3.5", help="rotate, cascade: average bits per weight to hand out")
+    p.add_argument("--device", default="cpu", help="rotate, cascade: cpu, or cuda when no other GPU job runs")
     p.add_argument("--m", default="1,8,16", help="turn: batch sizes")
     p.add_argument("--rounds", type=int, default=4, help="turn: timed rounds per implementation, in a rotating order")
     p.add_argument("--clock", type=int, default=None, help="turn: pin the graphics clock at this many MHz")
     p.add_argument("--bases", default="original,turned", type=lambda v: v.split(","),
-                   help="rotate, cascade: original, turned (fitted), random, blockN (fitted inside blocks of N dimensions), blockrandN")
+                   help="rotate, cascade, turn: original, turned (fitted), random, blockN (fitted inside blocks of N dimensions), blockrandN")
     p.add_argument("--ranks", default="1,2,4,8,16,32,64,128,256,512", help="energy: numbers of directions handled exactly")
-    p.add_argument("--run")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest `run` record)")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.run)

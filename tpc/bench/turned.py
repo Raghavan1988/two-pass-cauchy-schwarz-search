@@ -1,12 +1,13 @@
 """
-tpc/bench/turned.py — PURPOSE
-=============================
-Does a first pass in turned axes that reads fewer groups make the top-1 kernel FASTER, not only lighter? (tpc/head/turned.py)
+Does a first pass in turned axes (rotated axes fitted to data, tpc/rotated.py) that reads fewer groups make the top-1 kernel
+faster, not only lighter? (tpc/head/turned.py)
 
 Input: the states file of tpc.bench.embed_beir or tpc.bench.states: {"h": queries, "seq", "w": rows, "src"} in BF16. The axes are
 fitted on the queries of the first half of `seq` only; the other queries are searched. With --fit corpus (or both) the same
-kernel also runs with axes fitted to a fixed random sample of the ROWS, which is what earlier exact searches fit to: the
-difference between the two is what fitting to queries is worth. Names ending in "-corpus" are those settings.
+kernel also runs with axes fitted to a fixed random sample of the rows, which is what published exact searches fit to (FEXIPRO
+and others, docs/PRIOR_ART.md): the difference between the two is what fitting to queries is worth.
+Names: "turned-3" stores 3 groups; a trailing "e" means the dimensions inside each group were mixed (--mix); "-corpus" means
+the axes were fitted to the rows.
 
 For each setting (how many groups of 128 turned dimensions the first pass stores, and whether the dimensions inside a group are
 mixed), in this order:
@@ -35,7 +36,7 @@ OUT = RESULTS / "turned_bench.jsonl"
 def run(a) -> int:
     import torch
 
-    from tpc.head.kernel import GROUP, SEED_BLOCK, TwoPassHead
+    from tpc.head.kernel import GROUP, SEED_BLOCK, SUB, TwoPassHead
     from tpc.head.turned import TurnedHead, axes
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -75,7 +76,7 @@ def run(a) -> int:
         timed = []
         for name, (head, stored, even, src) in heads.items():
             rec = {**common, "record": "work", "impl": name, "stored": stored, "even": even, "fit": src, "bytes_read": head.bytes_read,
-                   "bytes_ratio": head.bytes_read / plain.bytes_read, "blocks_per_row": n // 16}
+                   "bytes_ratio": head.bytes_read / plain.bytes_read, "blocks_per_row": n // SUB}
             cells, good = [], True
             for m in ms:
                 wrong, blocks = 0, []
@@ -144,7 +145,7 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--cache")
     p.add_argument("--rows", type=int, default=0, help="use the first this many rows (0 = all the kernel can hold)")
@@ -156,8 +157,10 @@ def main() -> None:
     p.add_argument("--fit", default="queries", choices=("queries", "corpus", "both"), help="what the axes are fitted to")
     p.add_argument("--fit-rows", type=int, default=65536, help="rows sampled for a corpus fit")
     p.add_argument("--mix", default="both", choices=("both", "yes", "no"), help="mix the dimensions inside each group")
-    p.add_argument("--run")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest run)")
     a = p.parse_args()
+    if a.cmd == "run" and not a.cache:
+        p.error("run needs --cache <states file>")
     raise SystemExit(run(a) if a.cmd == "run" else report(a.run))
 
 

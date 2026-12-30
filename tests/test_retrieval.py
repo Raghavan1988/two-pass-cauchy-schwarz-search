@@ -32,7 +32,7 @@ def test_fp32_corpora_use_fp64_native_arithmetic():
     assert idx.native(q).dtype == torch.float32
 
 
-def test_standing_out_is_what_makes_it_cheap():
+def test_planted_neighbours_need_fewer_native_scores_than_random_data():
     work = {}
     for closeness in (0.0, 0.8):
         corpus, q = retrieval.synthetic(4000, 128, 8, seed=4, closeness=closeness)

@@ -1,17 +1,15 @@
 """
-tpc/head/turned.py — PURPOSE
-============================
-The two-pass top-1 kernel of tpc/head/kernel.py with its first pass in TURNED axes, where it reads only the leading groups.
+The two-pass top-1 kernel of tpc/head/kernel.py with its first pass in turned axes, where it reads only the leading groups.
 
 Why: in the axes fitted to the queries (tpc/rotated.py) a few groups of dimensions carry most of each query. The first pass
-then stores 4 bits for the first `stored` groups of 128 turned dimensions and NOTHING for the rest, so it reads
+then stores 4 bits for the first `stored` groups of 128 turned dimensions and nothing for the rest, so it reads
 stored / G of the bytes of the plain 4-bit first pass. What the unread groups could add is bounded, per row, like everything else.
 
-The second pass and the native scorer are those of tpc/head/kernel.py, untouched: survivors are scored with the ORIGINAL x and
+The second pass and the native scorer are those of tpc/head/kernel.py, untouched: survivors are scored with the original x and
 w, in the rescore kernel's arithmetic. So the result is the same token as `TwoPassHead(w)(x, prune=False)`, whatever V is.
 
-THE BOUND (derivation with every term in docs/METHOD.md, "The turned kernel"). V is ANY finite K x K FP32 matrix; it need not
-be a rotation. u = w V is DEFINED as the FP64 numbers computed at build time, Q is the 4-bit copy of u in the stored groups and
+The bound (derivation with every term in docs/METHOD.md, "The turned kernel"). V is any finite K x K FP32 matrix; it need not
+be a rotation. u = w V is defined as the FP64 numbers computed at build time, Q is the 4-bit copy of u in the stored groups and
 zero elsewhere, z = V^T x in real arithmetic, z~ what FP32 computes for it, z16 its FP16 copy. In real arithmetic
 
     x . w  =  z16 . Q  +  z16 . (u - Q)  +  (z - z16) . u  +  x . (w - V u)
@@ -38,7 +36,7 @@ A poor V (not orthogonal, badly fitted, even all zeros) makes the bound wide and
     TurnedHead(w, v, stored) the kernel; call it like TwoPassHead
 
 Limits: those of kernel.py, and K / 128 + 3 <= 32. Needs torch.backends.cuda.matmul.allow_tf32 = False (the turn is FP32).
-ROUND, SLACK, BOUND_UP and the factors below are part of the proof. Do not loosen them to prune more.
+ROUND, SLACK, BOUND_UP and the factors below are part of the proof: a smaller value needs a new derivation and a passing gate.
 """
 from __future__ import annotations
 
@@ -89,7 +87,7 @@ def pack_turned(w, v, stored: int, block_n: int = 64, rows: int = 8192) -> Head:
     qs, ss, es = [], [], []
     for part in w.split(rows):                                        # keeps the FP64 temporaries small
         w64 = part.double()
-        u = w64 @ v64                                                 # u is DEFINED as these FP64 numbers; its quality is measured next
+        u = w64 @ v64                                                 # u is defined as these FP64 numbers; its quality is measured next
         res = (w64 - u @ v64.T).abs()                                 # computed w - V u ...
         res = res + 1.01 * (k + 1) * U64 * (w64.abs() + (u.abs() @ absv.T) * (1 + 2.0**-40))      # ... plus what computing it lost
         f = u[:, :stored * GROUP].reshape(-1, stored, GROUP)
@@ -170,8 +168,8 @@ def _turned():
     @triton.jit
     def turned_prep(x_ptr, z_ptr, dz_ptr, unit_ptr, x16_ptr, sum_ptr, norm_ptr, sx, K, G: tl.constexpr, GS: tl.constexpr,
                     GROUP: tl.constexpr, SLACK: tl.constexpr):
-        # one program per row: the FP16 copy of the turned query, its sum per STORED group, and the 32 query-side numbers of
-        # the bound (module docstring). TINY inside the roots: squares below 1e-38 underflow, so a sum of them can read as zero
+        # one program per row: the FP16 copy of the turned query, its sum per stored group, and the 32 query-side numbers of
+        # the bound (module docstring). 1e-30 inside the roots: squares below 1e-38 underflow, so a sum of them can read as zero
         m = tl.program_id(0)
         total = 0.0
         lost = 0.0

@@ -1,11 +1,13 @@
 """
-tpc/bench/suite.py — PURPOSE
-============================
 One entry point that runs the checks and benchmarks the same way on any machine with one NVIDIA GPU: a laptop, a Modal
 container, a rented pod. Cloud wrappers (cloud/) only build the environment and call this.
 
   smoke   a few minutes. Tests, the synthetic gates, short benchmarks. With --model also real hidden states from that model.
-  full    the settings behind the numbers in the README. Needs --model.
+  full    the same steps at each benchmark's default settings. Needs --model. No full-tier run is on record (results/suite.jsonl
+          holds smoke runs): the published numbers come from the single commands in how-to-repro.md.
+
+Not run from here: tpc.bench.head_bits, rotation, turned, faiss_cmp, power_check, energy, int4_gptq, indexer_capture and
+indexer_turned. Each says in its docstring what it needs and how to run it.
 
 Every step is its own process. Its output is shown and kept in results/suite/<id>/<step>.log; one line per step is appended
 to results/suite.jsonl. The suite exits non-zero if any step fails. Timed steps take the GPU lock themselves.
@@ -47,7 +49,7 @@ def steps(tier: str, model: str | None, e2e: bool) -> list[tuple[str, list[str]]
 
 
 # A step runs only when the steps it rests on passed. Timings rest on the correctness gate of their path, and everything rests
-# on the tests: a speed number behind a failed gate is worthless (AGENTS.md, hard rule 1).
+# on the tests: a speed number behind a failed gate is worthless.
 NEEDS = {"head_check_synthetic": ("tests",), "head_bench_synthetic": ("head_check_synthetic",),
          "states": ("tests",), "head_check": ("states",), "head_adversarial": ("states",),
          "head_bench": ("head_check", "head_adversarial"), "spec": ("head_check", "head_adversarial"),
@@ -63,7 +65,7 @@ def blocked(name: str, bad: dict) -> str | None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tier", choices=("smoke", "full"), default="smoke")
     p.add_argument("--model", help="a Hugging Face causal LM with a BF16 output head, for the steps on real hidden states")
     p.add_argument("--e2e", action="store_true", help="also serve the model with vLLM, with and without the two-pass head")
@@ -80,7 +82,7 @@ def main() -> None:
     for name, cmd in steps(a.tier, a.model, a.e2e):
         if name in skip:
             if any(name in v for v in NEEDS.values()):
-                print(f"\n=== {name}: left out with --skip. The steps that rest on it run WITHOUT this check from this run.", flush=True)
+                print(f"\n=== {name}: left out with --skip. The steps that rest on it run without this check from this run.", flush=True)
             continue
         why = blocked(name, bad)
         if why:

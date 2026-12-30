@@ -1,8 +1,7 @@
 """
-tpc/bench/rotation.py — PURPOSE
-===============================
-Work study of the CERTIFIED search in turned axes (tpc/rotated.py), on captured data. It counts rows and models bytes; it
-measures no time, and there is no kernel for this first pass.
+Work study of the certified search in turned axes (rotated axes fitted to the queries, tpc/rotated.py), on captured data. It
+counts rows and models bytes and measures no time. There is no kernel for unequal bit widths; tpc/head/turned.py
+(tpc/bench/turned.py) is the kernel for the special case of 4 bits in the leading groups and none in the rest.
 
 Unlike the probes `rotate` and `cascade` of tpc/bench/head_bits.py (FP32, best possible floor, no rounding terms), every row
 here is searched with the full certificate and compared with the full native scan:
@@ -10,16 +9,19 @@ here is searched with the full certificate and compared with the full native sca
   gate          the top-1 id of every test row equals the native scan's (pinned scorer of tpc/arith.py, lower id on a tie)
   native        rows that still need a native score, per query: mean, p50, p95, max; and fallbacks
   bytes, step   for a batch of 1, 8 or 16 queries served together: the first pass and the rotation matrix are read once, plus
-                the native rows of every candidate that ANY query of the batch left. Queries are shuffled first, so
+                the native rows of every candidate that any query of the batch left. Queries are shuffled first, so
                 neighbours come from different requests. This is the number to compare for a served batch
 
 The input is a states-style file: `h` queries, `w` rows, `seq` (queries with seq at or below the median fit the axes and the
 bit plan; only the others are searched), `src`. For an output head that is the file of tpc/bench/states.py; for retrieval,
-question embeddings as `h` and passage embeddings as `w`.
+question embeddings as `h` and passage embeddings as `w`: the states.pt of tpc/bench/embed_beir.py, or the --states file of
+tpc/bench/embeddings.py.
 
-    python -m tpc.bench.rotation run --cache cache/states_emb_nq_minilm.pt [--rows 1024] [--groups 32,64] [--avg 2,2.5,3]
-                                     [--blocks 128] [--device cuda]
+    python -m tpc.bench.rotation run --cache cache/emb_beir_nq/states.pt [--rows 1024] [--groups 32,64] [--avg 2,2.5,3] [--device cpu]
+                                     [--blocks 128]                       # in brackets: the defaults; --blocks has none
     python -m tpc.bench.rotation report [--run <id>]
+
+The one recorded run was made on Modal: TPC_RESULTS=results/cloud/modal-retrieval-l40s-20261229-125416 re-prints it.
 """
 from __future__ import annotations
 
@@ -85,7 +87,8 @@ def run(a) -> int:
         def show(axes, group, plan, bits, idx):
             nonlocal ok
             r = study(idx, x, want, perm, native_row, axes != "original")
-            ref.update({m: r[f"bytes_step_batch{m}"] for m in BATCH} if not ref else {})
+            if not ref:                                               # the first index shown is the reference
+                ref.update({m: r[f"bytes_step_batch{m}"] for m in BATCH})
             rec = {**common, "axes": axes, "group": group, "plan": plan, "bits": bits, "bits_mean": sum(bits) / len(bits), **r,
                    **{f"reference_bytes_step_batch{m}": ref[m] for m in BATCH}, "gate": "PASS" if r["wrong"] == 0 else "FAIL", **environment()}
             append(OUT, rec)
@@ -113,15 +116,20 @@ def run(a) -> int:
 
 
 def report(rid: str | None) -> None:
+    if not OUT.exists():
+        raise SystemExit(f"{OUT} does not exist. For a cloud run: TPC_RESULTS=results/cloud/<run> python -m tpc.bench.rotation report")
     rows = [json.loads(x) for x in OUT.read_text().splitlines()]
     rid = rid or rows[-1]["run_id"]
-    for r in (r for r in rows if r["run_id"] == rid):
+    rows = [r for r in rows if r["run_id"] == rid]
+    if not rows:
+        raise SystemExit(f"no records for {rid}")
+    for r in rows:
         print(f"{r['axes']:<10}{r['group']:>6} {r['plan']:<30}{r['bits_mean']:>5.2f} {r['gate']:>5} native mean {r['native_mean']:>9.1f} p95 {r['native_p95']:>7.0f}  "
               + "  ".join(f"batch {m}: {r[f'bytes_step_batch{m}'] / r[f'reference_bytes_step_batch{m}']:.2f}x" for m in BATCH))
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--cache")
     p.add_argument("--rows", type=int, default=1024)
@@ -131,7 +139,7 @@ def main() -> None:
     p.add_argument("--blocks", default="", help="also fit inside blocks of this many neighbouring dimensions, comma separated")
     p.add_argument("--device", default="cpu")
     p.add_argument("--threads", type=int, default=12)
-    p.add_argument("--run")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest run)")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.run)

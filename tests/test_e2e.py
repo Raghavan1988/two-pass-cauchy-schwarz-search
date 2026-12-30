@@ -1,4 +1,6 @@
-"""Scoring of answers, the comparison of two runs, the rotation of the run order, and the head switch of the vLLM plugin."""
+"""CPU checks around the end-to-end runs: answer scoring and the comparison of two runs, the run order, the plugin's head modes
+and its acceptance rule, the verify gate on made-up run files, the power-source reading, the suite's step order, the Modal
+image's pins, the calibrated INT4 copy and the format of the SVAMP trace."""
 import importlib.util
 from collections import Counter
 from pathlib import Path
@@ -88,7 +90,8 @@ def test_replay_never_falls_through_to_a_serving_run(monkeypatch):
 
 
 def _verify_run(tmp_path, cases, differ, model="m/Tiny", arm="two-pass", weights=True):
-    """A small head, a states file for it, and the files a verify run leaves behind. `cases` is a list of (ours, vllm) makers."""
+    """A small head, a states file for it, and the files a verify run leaves behind. `cases` lists (ours, vllm) per saved token:
+    0 is the pinned winner of the row, 1 its runner-up."""
     import json
 
     import torch
@@ -163,7 +166,8 @@ def test_approximate_arms_are_never_gated_on_the_pinned_scorer(tmp_path, capsys)
     assert "marlin-int4" not in run.PINNED and "two-pass" in run.PINNED
     rec, cache, raw, out = _verify_run(tmp_path, [], differ=4646, arm="marlin-int4")
     assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
-    assert "GATE PASS" not in capsys.readouterr().out and "GATE FAIL" not in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "GATE PASS" not in said and "GATE FAIL" not in said
 
 
 def test_power_source_is_read_from_the_mains_supply(tmp_path):
@@ -216,7 +220,7 @@ def test_modal_image_installs_the_lock_file_and_checks_it():
     if not (Path(run.REPO) / "cloud" / "modal_app.py").exists():
         pytest.skip("cloud/ is not part of this checkout (the Modal image carries tpc/, tests/ and traces/ only)")
     src = (Path(run.REPO) / "cloud" / "modal_app.py").read_text()
-    assert ".uv_pip_install(*locked())" in src and 'f"{REMOTE}/requirements.lock"' in src and "PINS" not in src
+    assert ".uv_pip_install(*locked())" in src and 'f"{REMOTE}/requirements.lock"' in src and "PINS" not in src      # no hand-written pin list
     tree = ast.parse(src)
     keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("locked", "differences")
             or isinstance(n, ast.Assign) and n.targets[0].id in ("ROOT", "REMOTE", "OURS")

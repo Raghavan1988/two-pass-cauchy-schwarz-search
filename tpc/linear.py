@@ -1,6 +1,4 @@
 """
-tpc/linear.py — PURPOSE
-=======================
 Exact top-k of linear scores x . w over the rows of a matrix: the common engine of three applications.
 
     output head               w = the LM head, x = a hidden state, k = 1 (greedy) or more
@@ -22,6 +20,8 @@ from tpc.quantize import quantize
 
 
 class LinearIndex:
+    """w [N, K] with its low-bit copy: the exact top-k of x @ w.T for queries x [M, K]."""
+
     def __init__(self, w: torch.Tensor, bits: int = 4, group: int = 128, bound_group: int | None = None, arith: Arith | None = None):
         self.w = w
         self.n, self.k = w.shape
@@ -48,6 +48,8 @@ class LinearIndex:
 
     def search(self, x: torch.Tensor, k: int = 1, method: str = "seeded", batch: int | None = None, extra: torch.Tensor | None = None,
                leaders: bool = True, ordered: bool = True) -> select.Selection:
+        """Exact top-k ids with work counts. method="seeded" uses `extra` and `leaders` (select.seeded); method="interval" uses
+        `batch` and `ordered` (select.interval)."""
         lo, hi, guess, ok = self.bounds(x)
         native = lambda m, ids: self.native(x[m:m + 1], ids)[0]                                   # noqa: E731
         if method == "seeded":

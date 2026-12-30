@@ -1,16 +1,16 @@
 """
-tpc/bench/power_check.py — PURPOSE
-==================================
-How far can the power numbers in the records be trusted? Every timed record carries the mean of NVML's power reading, sampled
+Checks the power numbers in the records against the GPU's energy counter. Every timed record carries the mean of NVML's power reading, sampled
 at 10 Hz (tpc.bench.common.Monitor). NVML also keeps an energy counter (total energy consumption, millijoules since the driver
 was loaded). This check compares the two on the GPU it runs on, under a steady load and at idle:
 
     sampled_w    mean of the power readings in the window
     counter_w    (counter at the end - counter at the start) / length of the window
 
-and it reads the counter at several rates in between, because on the laptop GPU (driver 580.196.07) EVERY READ OF THE COUNTER
-ADDS TO IT: read 10 times a second it reported more than the GPU's power cap. That is why the Monitor does not read it, and
-why energy in this repository is sampled power times time.
+and it reads the counter at several rates in between, because on the RTX 4090 Laptop GPU this was developed on (driver
+580.196.07) every read of the counter adds to it: read 10 times a second it reported 1.41x the sampled power, more than the
+GPU's power cap (powercheck-20261229-161606-dd994d). An L40S with driver 620.70.10 did not show this
+(powercheck-20261230-010940-966e05). That is why the Monitor does not read the counter, and why energy in this repository is
+sampled power times time.
 
 The verdict compares only the windows where the counter was read twice (start and end). It is a statement about agreement of
 two readings of the same sensor chain, not about the wall socket: both are the GPU alone, and neither is calibrated here.
@@ -29,9 +29,10 @@ import time
 from tpc.bench.common import RESULTS, ac_online, append, environment, gpu_lock, run_id
 
 OUT = RESULTS / "power_check.jsonl"
+# (window name, power samples per second, counter reads per second; 0 = the counter is read only at the start and at the end)
 PLAN = (("two reads", 10, 0), ("counter at 10 Hz", 10, 10), ("two reads", 10, 0), ("counter at 100 Hz", 10, 100), ("two reads", 10, 0),
         ("power at 100 Hz", 100, 0), ("two reads", 10, 0))
-AGREE = 0.02                                                               # NVML states its power reading to about +/- 5%
+AGREE = 0.02      # largest |counter / sampled - 1| under load that counts as agreement. NVML states its power reading to about +/- 5%
 
 
 def run(a) -> int:
@@ -108,10 +109,10 @@ def report(rid: str | None) -> int:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
-    p.add_argument("--seconds", type=float, default=20.0)
-    p.add_argument("--run")
+    p.add_argument("--seconds", type=float, default=20.0, help="length of each window")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest run)")
     a = p.parse_args()
     raise SystemExit(run(a) if a.cmd == "run" else report(a.run))
 

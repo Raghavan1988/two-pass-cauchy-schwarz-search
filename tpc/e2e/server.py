@@ -1,10 +1,9 @@
 """
-tpc/e2e/server.py — PURPOSE
-===========================
-Starts and stops one `vllm serve` process for an end-to-end run, with or without the two-pass output head.
+Starts and stops one `vllm serve` process for an end-to-end run, with or without the two-pass output head. Imported by
+tpc/e2e/run.py; not a command of its own.
 
-The two arms run the SAME command. The only difference is the environment: TPC_HEAD=1 switches the plugin on
-(tpc/head/plugin/). The step timer plugin is loaded for both arms when a steps file is asked for.
+Every arm runs the same command. Only the environment differs: TPC_HEAD is unset for the stock server, 1 for the two-pass
+head, or another mode name of tpc/head/plugin/. The step timer plugin records for every arm when a steps file is given.
 Only the process group this module started is ever signalled.
 """
 from __future__ import annotations
@@ -23,10 +22,10 @@ OURS = ("TPC_HEAD", "TPC_HEAD_STATS", "TPC_HEAD_VERIFY", "TPC_STEP_TIMER", "TPC_
 
 
 def vllm_bin() -> str:
-    """The `vllm` of THIS Python environment: another one on PATH could be another version."""
+    """The `vllm` of this Python environment: another one on PATH could be another version."""
     exe = Path(sys.executable).parent / "vllm"
     if not exe.exists():
-        raise FileNotFoundError(f"{exe} not found: install the serving extra (uv pip install -e '.[serve]')")
+        raise FileNotFoundError(f"{exe} not found: install the pinned environment (uv pip install -r requirements.lock)")
     return str(exe)
 
 

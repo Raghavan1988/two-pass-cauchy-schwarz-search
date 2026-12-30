@@ -1,19 +1,21 @@
 """
-tpc/bench/embed_beir.py — PURPOSE
-=================================
 Embeds a public retrieval set in the BEIR layout on the Hugging Face hub (corpus and queries as parquet, labels in test.tsv)
-with a sentence-embedding model, for the retrieval studies at a larger scale than tpc/bench/embeddings.py.
+with a sentence-embedding model, for the retrieval studies at a larger scale than tpc/bench/embeddings.py. Needs pyarrow,
+which is not in requirements.lock: uv pip install --python .venv/bin/python pyarrow (cloud/modal_jobs.py does the same in its
+image).
 
   corpus        `--rows` passages: every passage a test question is labelled with, filled up with others drawn at random (seed 0)
   queries       the labelled test questions, shuffled (seed 0), split in two: the first `--test` are searched, the rest only fit
                 (a rotation, a bit plan). Nothing may be fitted on the searched ones.
 
-Written to --out as three files:
-  corpus.pt   [N, d] FP32 unit vectors      queries.pt  [test, d] FP32
-  states.pt   {"h": fit + test queries, "seq": 0 for fit and 1 for test, "w": corpus, "src"} in BF16, the input of tpc.bench.rotation
+Written to the directory --out:
+  corpus.pt   [N, d] FP32 unit vectors      queries.pt  [test, d] FP32      (the input of tpc.bench.retrieval)
+  states.pt   {"h": fit + test queries, "seq": 0 for fit and 1 for test, "w": corpus, "src"} in BF16, the input of
+              tpc.bench.rotation, turned and faiss_cmp. Note the BF16: those studies search the embeddings as rounded to BF16
   meta.json   counts, and for how many test questions the nearest passage is a labelled one
 
-The model runs in half precision (mean over tokens, then length 1). The output is captured data, not committed and not uploaded.
+The model runs in half precision; pooling is the mean over tokens, normalised to unit length. Write the output under cache/,
+which is git-ignored.
 
     python -m tpc.bench.embed_beir --out cache/emb_beir_nq --rows 1048576
 """
@@ -61,7 +63,7 @@ def embed(texts: list[str], model: str, batch: int, max_len: int, device: str):
 def main() -> None:
     import torch
 
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
     p.add_argument("--data", default="BeIR/nq")
     p.add_argument("--qrels", default="BeIR/nq-qrels")

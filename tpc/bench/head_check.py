@@ -1,6 +1,4 @@
 """
-tpc/bench/head_check.py — PURPOSE
-=================================
 Correctness gate of the Triton output head (tpc/head/kernel.py) on real hidden states, or on a synthetic head when no
 states are given (the cloud smoke test).
 
@@ -69,7 +67,7 @@ def check(h, w, block_n: int = 64, tree_rows: int = 64) -> dict:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--cache")
     p.add_argument("--synthetic", help="NxK, for example 32768x1024")
     p.add_argument("--block-n", type=int, default=64)

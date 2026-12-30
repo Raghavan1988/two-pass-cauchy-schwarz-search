@@ -1,17 +1,25 @@
 """
-tpc/bench/common.py — PURPOSE
-=============================
-What every benchmark shares: one GPU job at a time, CUDA-graph timing, a 10 Hz monitor of clock, temperature and power, and
-append-only JSONL records that say where they were measured.
+What every benchmark shares: one GPU job at a time (`gpu_lock`, which also keeps the machine awake), CUDA-graph timing, a
+10 Hz monitor of clock, temperature, power and power source, and append-only JSONL records that say where they were measured.
 
 Timing method. Serving engines replay decode steps as CUDA graphs, so launches are timed the same way:
-    graph_of(fn, reps)   one graph holding `reps` calls on `reps` different inputs: the mean cost per call, least overhead
-    each_call(fns)       one graph per input, each replay timed by itself: the per-call distribution (p50, p95, max). A two-pass
-                         search does data-dependent work, so its tail matters and a mean hides it.
-Times come from CUDA events on the GPU's own clock.
+    graph_of(fn, reps), drive(g, calls, seconds)   one graph holding `reps` calls on `reps` different inputs, replayed for a
+                         fixed time: the mean cost per call, with the least overhead. Host clock, synchronised at both ends
+    each_call(fn, n_inputs, iters)                 one graph per input, each replay timed by itself with CUDA events: the
+                         per-call distribution (p50, p95, max). A two-pass search does data-dependent work, so its tail
+                         matters and a mean hides it.
 
-Nothing here needs root. Clocks are left as the driver sets them and are recorded, because a laptop GPU that heats up or hits
-its power limit changes speed mid-run.
+Clocks are left as the driver sets them and are recorded, because a GPU that heats up or hits its power limit changes speed
+mid-run. `locked_clock` pins the clock instead. It is the only thing here that needs root (passwordless `sudo nvidia-smi`),
+and it runs only when a benchmark is given --clock.
+
+One GPU is assumed, index 0: the clock pin, the monitor and the driver query all address it.
+
+Environment:
+    TPC_RESULTS    directory of the result files (default results/). Set it to results/cloud/<run> to `report` a cloud run
+    TPC_GPU_LOCK   lock file of `gpu_lock` (default /tmp/tpc-gpu0.lock)
+    TPC_PLATFORM   the `platform` field of every record (default local)
+    TPC_GIT_SHA    the `git_sha` field where there is no .git (the cloud wrappers set it)
 """
 from __future__ import annotations
 
@@ -36,12 +44,16 @@ def run_id(prefix: str) -> str:
     return f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
 
 
+CODE = ("tpc", "cloud", "tests", "traces", "pyproject.toml", "requirements.lock")     # what a result depends on
+
+
 def git_sha() -> str:
+    """The commit, with `-dirty` if code or inputs differ from it. Result files appended by earlier runs do not count."""
     if os.environ.get("TPC_GIT_SHA"):                                 # set by cloud wrappers: the container has no .git
         return os.environ["TPC_GIT_SHA"]
     try:
         sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", *CODE], capture_output=True, text=True, timeout=10).stdout.strip()
         return (sha or "unknown") + ("-dirty" if dirty else "")
     except Exception:
         return "unknown"
@@ -67,14 +79,14 @@ def ac_online(root: Path = Path("/sys/class/power_supply")) -> int | None:
 @contextlib.contextmanager
 def awake(why: str = "a GPU measurement is running"):
     """
-    Keeps the machine from going to sleep while a measurement runs. A suspend with a job on the GPU does not come back: on
-    2026-12-29 a lid switch that fired for 3 s crashed the NVIDIA driver in the middle of a series (worklog). Two inhibitors are
-    held, neither of which needs root:
+    Keeps the machine from going to sleep while a measurement runs. A suspend with a job on the GPU can crash the NVIDIA
+    driver, and on a laptop a lid switch that fires for a few seconds is enough: that ended one series during development.
+    Two inhibitors are held, neither of which needs root:
         logind  `systemd-inhibit`        the lid switch, sleep and idle
         gnome   `gnome-session-inhibit`  the desktop's own suspend when idle, which a logind inhibitor of the same user does not stop
     One helper process holds both. It watches this process and lets go when this process ends, however it ends, so a killed run
-    cannot leave the machine unable to sleep. Yields the names of what is held: an empty list where there is no systemd (a
-    container, a cloud GPU), which is silent, and a printed note where there is one and it refused.
+    cannot leave the machine unable to sleep. Yields the names of the inhibitors held. The list is empty, and nothing is
+    printed, where there is no systemd (a container, a cloud GPU); where systemd is present but refuses, a note is printed.
     """
     logind, gnome, tail = shutil.which("systemd-inhibit"), shutil.which("gnome-session-inhibit"), shutil.which("tail")
     watch = [tail, f"--pid={os.getpid()}", "-f", "/dev/null"]              # ends when this process does
@@ -160,8 +172,8 @@ def environment() -> dict:
         p = torch.cuda.get_device_properties(0)
         env.update(gpu_name=p.name, gpu_memory_gb=round(p.total_memory / 2**30, 1), gpu_capability=f"{p.major}.{p.minor}")
         try:
-            q = subprocess.run(["nvidia-smi", "--query-gpu=driver_version,power.limit", "--format=csv,noheader"], capture_output=True, text=True,
-                               timeout=10).stdout.strip().split(", ")
+            q = subprocess.run(["nvidia-smi", "-i", "0", "--query-gpu=driver_version,power.limit", "--format=csv,noheader"], capture_output=True,
+                               text=True, timeout=10).stdout.strip().split(", ")
             env.update(driver=q[0], power_limit=q[1] if len(q) > 1 else None, ac_online=ac_online())
         except Exception:
             pass
@@ -286,8 +298,7 @@ def quantiles(v: list[float], qs=(0.5, 0.95, 0.99)) -> dict:
 def order(impls, rnd: int) -> list[str]:
     """
     Rotate by one place per round, and reverse on every second pass through the rotations. Over 2 * len(impls) rounds every
-    implementation runs in every position equally often and follows each neighbour equally often. (An earlier version
-    reversed on every odd round, which for two implementations undid the rotation: the first one always ran first.)
+    implementation runs in every position equally often and follows each neighbour equally often.
     """
     n = len(impls)
     r = rnd % n

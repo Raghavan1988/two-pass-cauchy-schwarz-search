@@ -1,10 +1,8 @@
 """
-tpc/indexer/turned.py — PURPOSE
-===============================
-Exact top-k of indexer scores  t = sum_h w_h relu(q_h . k)  with the first pass in TURNED axes and an own number of bits per
-group of turned dimensions: tpc/rotated.py's first pass under the certificates of tpc/indexer/certificates.py.
+Exact top-k of indexer scores  t = sum_h w_h relu(q_h . k)  with the first pass in turned axes and its own number of bits for
+each group of turned dimensions: tpc/rotated.py's first pass under the certificates of tpc/indexer/certificates.py.
 
-For ANY d x d matrix V and the stored FP64 numbers u (the computed k V), each head's dot product is, in real arithmetic,
+For any d x d matrix V and the stored FP64 numbers u (the computed k V), each head's dot product is, in real arithmetic,
 
     q_h . k  =  z~_h . u_hat  +  z~_h . (u - u_hat)  +  (z_h - z~_h) . u  +  q_h . (k - V u)          z_h = V^T q_h
 
@@ -18,19 +16,20 @@ because turning is linear: for a set S of heads with weights w_h >= 0,
 
     sum_{h in S} w_h (q_h . k)  =  sum_S w_h (z~_h . u_hat)  +  (sum_S w_h z~_h) . (u - u_hat)  +  sum_S w_h [(z_h - z~_h) . u + q_h . (k - V u)]
 
-The middle term is bounded per group through the norm of the SUMMED turned query, as before; the last by sum_S w_h of the last
-three parts of eps_h (triangle inequality); the first is within sum_S w_h of the first and fourth part of eps_h of sum_S w_h a_h.
+The middle term is bounded per group through the norm of the summed turned query, as before; the last by sum_S w_h times the
+second and third part of eps_h (triangle inequality); the first is within sum_S w_h times the first and fourth part of eps_h
+of sum_S w_h a_h.
 So `Screen` is filled with the turned queries, the turned radii and eps_h, and `independent`, `joint_subsets`, `joint_active` and
-`finish` run unchanged. Nothing is assumed about V: a poor V, a poor u or a poor bit plan widens the interval and cannot make it
-wrong. A group with 0 bits is not stored and its whole length is its radius.
+`finish` run unchanged. As in tpc/rotated.py, nothing is assumed about V: it only decides how wide the interval is. A group
+with 0 bits is not stored and its whole length is its radius.
 
-The native scorer and the second pass are those of tpc/indexer: survivors are scored with the ORIGINAL q and keys. Keys with a
+The native scorer and the second pass are those of tpc/indexer: survivors are scored with the original q and keys. Keys with a
 gain (the DeepSeek-like format) are not supported here.
 
     TurnedIndexerIndex(keys, v, bits, group)     .search / .bounds / .reference as IndexerIndex; v = None is the identity.
                                                  .extra_bytes: the matrix, read once per query: 4 d^2 if its entries are FP32
                                                  numbers, 8 d^2 otherwise, 2 d for a reordering, 0 for the identity
-    fit_axes(kind, q_fit, keys, group)           V from OTHER queries and keys than the ones searched
+    fit_axes(kind, q_fit, keys, group)           V from other queries and keys than the ones searched
     plan(q_fit, keys, v, group, average)         bits per group for an average number of bits per value
 
 PyTorch reference: it counts work and models bytes. It supports no claim about time.
@@ -54,8 +53,10 @@ def fit_axes(kind: str, q_fit: torch.Tensor, keys: torch.Tensor, group: int) -> 
       sorted    no turning: the stored dimensions reordered by RMS of the queries times RMS of the keys, strongest first
       queries   principal directions of the queries' uncentred second moment (all heads pooled), strongest first
       keys      the same of the keys
-      product   directions that are strong in queries AND keys: eigenvectors of Sq^1/2 Sk Sq^1/2 mapped back through Sq^-1/2 is
-                not orthogonal, so the orthogonal stand-in is used: eigenvectors of Sq + Sk after each is scaled to unit trace
+      product   directions that are strong in both queries and keys. The direct choice, the eigenvectors of Sq^1/2 Sk Sq^1/2
+                mapped back through Sq^-1/2, is not orthogonal, so an orthogonal stand-in is used: the eigenvectors of
+                Sq + Sk after each is scaled to unit trace
+    `group` is not used by any kind so far.
     """
     if kind not in AXES:
         raise ValueError(f"unknown axes {kind!r}: one of {AXES}")
@@ -81,6 +82,7 @@ def plan(q_fit: torch.Tensor, keys: torch.Tensor, v: torch.Tensor | None, group:
 class TurnedIndexerIndex(IndexerIndex):
     def __init__(self, keys: torch.Tensor, v: torch.Tensor | None = None, bits: int | list[int] = 4, group: int = 16):
         """keys [N, d]: the values the native key cache holds (FP32-representable). v: any finite d x d matrix, or None."""
+        # no super().__init__(): the parent would build the plain low-bit copy of the keys, which the turned copy replaces
         self.keys, self.gain = keys, None
         self.n, self.d = keys.shape
         self.rot = RotatedIndex(keys, v, bits, group, arith=ARITH)

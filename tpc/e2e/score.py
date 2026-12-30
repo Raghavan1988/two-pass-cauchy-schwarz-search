@@ -1,10 +1,9 @@
 """
-tpc/e2e/score.py — PURPOSE
-==========================
-Scores a model's answer to a GSM8K question against the reference number, and compares two runs on the same questions.
+Scores a model's answer to a word problem (GSM8K, SVAMP) against the reference number of the trace, and compares two runs on
+the same questions. Imported by tpc/e2e/run.py.
 
-The requests ask for a last line of the form 'Answer: <number>'. The scored answer is the first number after the LAST
-'Answer' in the text. A text without one has no answer and counts as wrong: nothing is guessed from other numbers.
+The requests ask for a last line of the form 'Answer: <number>'. The scored answer is the first number after the last
+'Answer' or 'answer' in the text. A text without one has no answer and counts as wrong: nothing is guessed from other numbers.
 
   answer(text)            the number as a float, or None
   correct(text, gold)     True when the answer equals the reference number

@@ -1,7 +1,5 @@
 """
-tpc/bench/faiss_child.py — PURPOSE
-==================================
-FAISS's exact GPU search (GpuIndexFlatIP), driven by tpc.bench.faiss_cmp from a SECOND environment: FAISS's GPU build links
+FAISS's exact GPU search (GpuIndexFlatIP), driven by tpc.bench.faiss_cmp from a second environment: FAISS's GPU build links
 CUDA 12 libraries and the pinned torch is a CUDA 13 build, so the two do not share a process. This file imports nothing from
 the package and needs only faiss-gpu and numpy:
 

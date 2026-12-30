@@ -1,6 +1,4 @@
 """
-tpc/indexer/search.py — PURPOSE
-===============================
 Exact top-k of indexer scores by two passes, in plain PyTorch. The four configurations a pruning study compares:
 
     native                                           reference(): score every key natively
@@ -9,10 +7,10 @@ Exact top-k of indexer scores by two passes, in plain PyTorch. The four configur
     method="interval", bound="joint", joint_on="undecided"
                                                      per-head bound first, the joint bound only where that left a key undecided
 
-`ordered=False` (the default here) returns the selected SET with ids ascending, which is what attention consumes. An equal
+`ordered=False` (the default here) returns the selected set with ids ascending, which is what attention consumes. An equal
 set does not by itself make downstream attention bit-identical: the consumer must also not depend on the order.
 
-`synthetic()` makes test tensors. They exercise the code and show how pruning depends on the data. They are NOT evidence of
+`synthetic()` makes test tensors. They exercise the code and show how pruning depends on the data. They are not evidence of
 pruning on a real model: that needs queries and keys captured from one.
 """
 from __future__ import annotations

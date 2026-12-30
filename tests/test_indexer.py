@@ -9,6 +9,8 @@ from tpc.indexer import certificates as cert
 from tpc.indexer.reference import Preset
 from tpc.indexer.search import as_set
 
+# Small versions of the presets in tpc/indexer/reference.py. QSA: the Qwen-like shape (one key per block of tokens, a few
+# unsigned heads). DSA: the DeepSeek-like shape (one key per token, many signed heads).
 QSA_S = Preset("qsa-small", heads=4, dim=64, topk=32, key_format="fp8", signed=False, unit="block")
 BF16_S = Preset("qsa-bf16-small", heads=4, dim=64, topk=32, key_format="bf16", signed=False, unit="block")
 DSA_S = Preset("dsa-small", heads=12, dim=64, topk=48, key_format="fp8_scaled", signed=True, unit="token")
@@ -274,8 +276,8 @@ def test_unknown_options_are_refused():
 
 
 @pytest.mark.parametrize("method", ["seeded", "interval"])
-def test_a_bound_that_overflows_to_fp32_never_lets_a_masked_key_win(method):
-    """The case of the outside reviews: finite in FP64, infinite after the rounding to FP32. Key 0 is masked and must not be returned."""
+def test_a_bound_that_overflows_in_fp32_never_lets_a_masked_key_win(method):
+    """A bound that is finite in FP64 and infinite once rounded to FP32. Key 0 is masked and must not be returned."""
     idx = IndexerIndex(torch.ones(3, 128), bits=4)
     q, w = torch.full((1, 1, 128), 1e10), torch.full((1, 1), -1e30)
     valid = torch.tensor([[False, True, True]])
@@ -288,7 +290,7 @@ def test_a_bound_that_overflows_to_fp32_never_lets_a_masked_key_win(method):
 
 @pytest.mark.parametrize("method", ["seeded", "interval"])
 def test_selection_excludes_masked_ids_by_id_not_by_score(method):
-    """Straight on tpc/select.py: non-finite ends on valid candidates mean a fallback, and counts never go negative."""
+    """Directly on tpc/select.py: a non-finite interval end on a valid candidate means a fallback, and the counts never go negative."""
     from tpc import select
 
     score = torch.tensor([[5.0, 1.0, 4.0, 3.0, 2.0, 0.5]])

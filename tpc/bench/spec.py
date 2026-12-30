@@ -1,14 +1,15 @@
 """
-tpc/bench/spec.py — PURPOSE
-===========================
 Greedy speculative verification with an exact head, on real hidden states.
 
   step time    A verification step asks the target's head for n + 1 argmaxes at consecutive positions of one sequence
                (n draft tokens and one bonus token). Timed: the BF16 head and the Triton two-pass head on such windows.
-               The kernel does not use the draft token yet; this is what the head as it stands gives a verification step.
-  seed study   Plain PyTorch, counts not time: how many of the N vocabulary rows still need a native score when the floor
-               comes from the screen's leader (the head as it is), from a RIGHT draft token alone (no leader search), or
-               from a WRONG draft token alone (the runner-up, or a random token).
+               The kernel does not use the draft token (the seed study found no gain from it): this is what the head as it
+               stands gives a verification step. Gate: on every timed window the kernel's tokens equal its own full scan
+               (`prune_errors` in the record), checked before the window is timed.
+  seed study   Plain PyTorch, counts not time. The floor is the exact score of one known candidate; every vocabulary row
+               whose upper bound lies below it is ruled out. Counted: how many of the N rows still need a native score when
+               the floor comes from the first pass's leader (the head as it is), from a right draft token alone (no leader
+               search), or from a wrong draft token alone (the runner-up, or a random token).
                Gate: every variant returns the same targets as the full native scan.
 
     python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt [--drafts 1,3,5,7] [--rounds 3] [--seconds 3] [--rows 256]
@@ -78,15 +79,19 @@ def run(a) -> int:
         bad = 0
         for n in drafts:
             xs = windows(h, seq, n + 1)
-            bad += sum(int((head(x).long() != head(x, prune=False).long()).sum()) for x in xs)
+            errors = sum(int((head(x).long() != head(x, prune=False).long()).sum()) for x in xs)
+            bad += errors
+            print(f"drafts {n}: GATE {'FAIL' if errors else 'PASS'} ({errors} kernel prune errors on {len(xs)} windows)", flush=True)
+            if errors:
+                continue                                                # a setting whose gate fails is not timed
             graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), len(xs)) for i in fns}
             for rnd in range(a.rounds):
                 for impl in order(tuple(fns), rnd):
                     with Monitor() as mon:
                         drive(graphs[impl], len(xs), 1.0)
                         calls, t0, t1 = drive(graphs[impl], len(xs), a.seconds)
-                    append(OUT, {**common, "record": "step", "drafts": n, "rows": n + 1, "round": rnd, "impl": impl, "us_per_step": (t1 - t0) / calls * 1e6,
-                                 **mon.summary(t0, t1)})
+                    append(OUT, {**common, "record": "step", "drafts": n, "rows": n + 1, "round": rnd, "impl": impl, "prune_errors": errors,
+                                 "us_per_step": (t1 - t0) / calls * 1e6, **mon.summary(t0, t1)})
             del graphs
         study, wrong = seed_study(w, h, a.rows)
         for rec in study:
@@ -118,7 +123,7 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--cache")
     p.add_argument("--drafts", default="1,3,5,7")
@@ -126,10 +131,12 @@ def main() -> None:
     p.add_argument("--seconds", type=float, default=3.0)
     p.add_argument("--rows", type=int, default=256, help="states in the seed study")
     p.add_argument("--clock", type=int)
-    p.add_argument("--run-id")
+    p.add_argument("--run-id", "--run", help="report: a run id (default: the latest run)")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.run_id)
+    if not a.cache:
+        p.error("run needs --cache <states file of tpc.bench.states>")
     sys.exit(run(a))
 
 

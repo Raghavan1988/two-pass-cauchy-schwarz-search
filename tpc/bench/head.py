@@ -1,19 +1,19 @@
 """
-tpc/bench/head.py — PURPOSE
-===========================
 Latency of the output head on real hidden states: the two-pass Triton head against the head a server runs today.
 
   bf16          BF16 matmul, logits to FP32, argmax: the stock head
-  two-pass      tpc/head/kernel.py: the same token as its own full scan (tpc/bench/head_check.py is the gate)
-  marlin-fp8    vLLM's Marlin FP8 GEMM + argmax      NOT guaranteed to give the same token; needs vLLM
-  marlin-int4   vLLM's Marlin int4 GEMM + argmax     NOT guaranteed to give the same token; needs vLLM
+  two-pass      tpc/head/kernel.py: the same token as its own full scan. Every batch that is timed is checked for that first
+                (`prune_errors`, and a GATE line per batch size); tpc/bench/head_check.py is the gate over all states
+  marlin-fp8    vLLM's Marlin FP8 GEMM + argmax      not guaranteed to give the same token; needs vLLM
+  marlin-int4   vLLM's Marlin int4 GEMM + argmax     not guaranteed to give the same token; needs vLLM
 
 Method: 50 different batches of real states per batch size, because the two-pass head's work depends on the data. Two numbers:
   us_per_call   the mean cost per call, from one CUDA graph of all 50 calls driven for --seconds, implementations interleaved
                 and rotated over --rounds so drift in clock or temperature hits them alike
   per call      p50 / p95 / p99 / max of single calls, one graph per batch: the tail a mean hides
 Clock, temperature and power are sampled at 10 Hz and stored with every record. By default the clock is left alone, as in
-serving: under a power cap each implementation then settles at its own frequency. --clock MHZ pins it for all of them.
+serving: under a power cap each implementation then settles at its own frequency. --clock MHZ pins it for all of them
+(660 MHz, in the example below, is a clock the development laptop holds under its power cap: choose one your GPU holds).
 
     python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt [--m 1,4,8,16] [--rounds 3] [--seconds 5] [--clock 660]
     python -m tpc.bench.head run --synthetic 32768x1024               a random head: plumbing only, not evidence
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from statistics import mean, median
 
@@ -30,7 +31,6 @@ from tpc.bench.common import RESULTS, Monitor, append, drive, each_call, environ
 
 OUT = RESULTS / "head_bench.jsonl"
 BATCHES = 50
-EXACT = ("bf16", "two-pass")
 
 
 def build(w, block_n: int, chunk: int, max_m: int, marlin: bool):
@@ -49,7 +49,7 @@ def build(w, block_n: int, chunk: int, max_m: int, marlin: bool):
             from vllm.scalar_type import scalar_types
 
             n, k = w.shape
-            s = w.float().abs().max() / 448.0
+            s = w.float().abs().max() / 448.0                         # 448: the largest finite FP8 (E4M3) value
             layer = torch.nn.Module()
             layer.output_size_per_partition, layer.input_size_per_partition, layer.orig_dtype, layer.logical_widths = n, k, torch.bfloat16, [n]
             layer.weight = torch.nn.Parameter((w.float() / s).to(torch.float8_e4m3fn).t().contiguous(), requires_grad=False)
@@ -72,7 +72,7 @@ def batches(h, m: int):
     return [h[torch.randperm(len(h), generator=g)[:m].cuda()].contiguous() for _ in range(BATCHES)]
 
 
-def run(a) -> None:
+def run(a) -> int:
     import torch
 
     from tpc.bench.states import load_states
@@ -95,9 +95,18 @@ def run(a) -> None:
         warm = True
         for m in ms:
             xs = batches(h, m)
+            errors, blocks = 0, []
+            for x in xs:                                                # the gate of this batch size, before anything is timed
+                full = head(x, prune=False).clone()
+                errors += int((head(x) != full).sum())
+                blocks.append(float(head.cnt[:m].sum(1).float().mean()))    # head.cnt belongs to the pruned call just made
+            blocks = mean(blocks)
+            if errors:
+                print(f"GATE FAIL at M={m}: {errors} of {m * BATCHES} tokens differ from the kernel's own full scan. Nothing more is timed.", flush=True)
+                return 1
+            print(f"M={m:<2} GATE PASS: the {m * BATCHES} tokens of the timed batches equal the kernel's own full scan", flush=True)
             truth = [fns["bf16"](x).clone() for x in xs]
             same = {i: sum(int((fns[i](x) == t).sum()) for x, t in zip(xs, truth)) for i in impls}
-            blocks = mean(float(head.cnt[:m].sum(1).float().mean()) for x in xs if head(x) is not None)
             graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), BATCHES) for i in impls}
             if warm:
                 drive(graphs["bf16"], BATCHES, a.warmup)
@@ -108,7 +117,7 @@ def run(a) -> None:
                         drive(graphs[impl], BATCHES, a.preroll)
                         calls, t0, t1 = drive(graphs[impl], BATCHES, a.seconds)
                     rec = {**common, "record": "window", "m": m, "round": rnd, "position": pos, "impl": impl, "calls": calls,
-                           "us_per_call": (t1 - t0) / calls * 1e6, **mon.summary(t0, t1)}
+                           "prune_errors": errors, "us_per_call": (t1 - t0) / calls * 1e6, **mon.summary(t0, t1)}
                     append(OUT, rec)
                     print(f"M={m:<2} r{rnd} {impl:<12} {rec['us_per_call']:8.1f} us  {rec.get('clock_mhz_mean', 0):6.0f} MHz "
                           f"{rec.get('temp_c_max', 0)} C {rec.get('power_w_mean', 0):6.1f} W", flush=True)
@@ -121,6 +130,8 @@ def run(a) -> None:
                 print(f"M={m:<2} per call {impl:<12} p50 {q['p50']:7.1f}  p95 {q['p95']:7.1f}  p99 {q['p99']:7.1f}  max {q['max']:7.1f} us   "
                       f"same token as bf16 {same[impl]}/{m * BATCHES}", flush=True)
     report(rid)
+    print("GATE PASS: every timed batch gave the tokens of the kernel's own full scan")
+    return 0
 
 
 def report(rid: str | None) -> None:
@@ -156,12 +167,12 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--cache")
     p.add_argument("--synthetic", help="NxK random head instead of captured states")
     p.add_argument("--clock", type=int, help="pin the graphics clock at this many MHz (passwordless sudo nvidia-smi)")
-    p.add_argument("--run-id")
+    p.add_argument("--run-id", "--run", help="report: a run id (default: the latest run)")
     p.add_argument("--m", default="1,4,8,16")
     p.add_argument("--block-n", type=int, default=64)
     p.add_argument("--chunk", type=int, default=32)
@@ -175,8 +186,9 @@ def main() -> None:
     if a.cmd == "report":
         return report(a.run_id)
     t0 = time.time()
-    run(a)
+    code = run(a)
     print(f"{time.time() - t0:.0f} s")
+    sys.exit(code)
 
 
 if __name__ == "__main__":

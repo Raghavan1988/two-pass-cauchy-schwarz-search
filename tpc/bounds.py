@@ -1,12 +1,10 @@
 """
-tpc/bounds.py — PURPOSE
-=======================
 Certified intervals for linear scores. For a query x and a row w with low-bit copy w_hat, the native score f (tpc/arith.py)
 and the screen score a = x . w_hat computed in FP32 satisfy
 
     |f - a| <=  sum_g ||x_g|| * ||w_g - w_hat_g||          Cauchy-Schwarz per group: what the copy lost
               + dot_error(K) * ||x|| * ||w||               the native tree sum against real arithmetic
-              + 1.01 K u32  * ||x|| * ||w_hat||            the screen: an FP32 dot of K terms in ANY order (BLAS, FMA, blocked)
+              + 1.01 K u32  * ||x|| * ||w_hat||            the screen: an FP32 dot of K terms in any order (BLAS, FMA, blocked)
               + K * 2^-148                                 products that underflow
 
 Every norm is rounded up, the sum is formed in FP64 and widened, and the two ends are moved outwards by one FP64 step. So

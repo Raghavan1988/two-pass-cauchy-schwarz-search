@@ -1,6 +1,4 @@
 """
-tpc/e2e/client.py — PURPOSE
-===========================
 Replays a fixed request trace against an OpenAI-compatible server with streaming, and times every request.
 
   ttft_ms    request sent -> first content token received           (time to first token)
@@ -8,7 +6,8 @@ Replays a fixed request trace against an OpenAI-compatible server with streaming
   e2e_ms     request sent -> stream closed
 Token counts come from the server's usage report, not from counting chunks: a server may pack several tokens in one chunk.
 
-Every request is greedy (temperature 0, seed 0, thinking off), so both arms of a comparison are asked for the same tokens.
+Every request is greedy (temperature 0, seed 0, thinking off), so every arm of a comparison is asked for the same tokens.
+Imported by tpc/e2e/run.py; not a command of its own.
 
   closed loop   `concurrency` requests are in flight at all times: a steady batch size, the right setting to compare steps
   open loop     each request is sent at its `arrival_s` from the trace: bursts and idle gaps, as in real traffic
@@ -24,19 +23,18 @@ from concurrent.futures import ThreadPoolExecutor
 SAMPLING = {"temperature": 0.0, "seed": 0, "chat_template_kwargs": {"enable_thinking": False}}
 
 
-def payload(item: dict, max_tokens: int | None, thinking: bool = False) -> dict:
-    """`thinking` lets the model reason before it answers (Qwen3's chat template): much longer outputs, still greedy."""
+def payload(item: dict, max_tokens: int | None) -> dict:
     return {"model": "model", "messages": item["messages"], "max_tokens": max_tokens or item["max_tokens"], "stream": True,
-            "stream_options": {"include_usage": True}, **SAMPLING, "chat_template_kwargs": {"enable_thinking": thinking}}
+            "stream_options": {"include_usage": True}, **SAMPLING}
 
 
-def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float, thinking: bool = False) -> dict:
+def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float) -> dict:
     rec = {"id": item["id"], "error": None, "completion_tokens": None, "prompt_tokens": None, "finish_reason": None}
     text, first, last = [], None, None
     sent = time.perf_counter()
     rec["sent_s"] = sent - t_zero
     try:
-        with client.stream("POST", url + "/v1/chat/completions", json=payload(item, max_tokens, thinking)) as r:
+        with client.stream("POST", url + "/v1/chat/completions", json=payload(item, max_tokens)) as r:
             r.raise_for_status()
             for line in r.iter_lines():
                 if not line.startswith("data: ") or line == "data: [DONE]":
@@ -63,8 +61,7 @@ def one(client, url: str, item: dict, max_tokens: int | None, t_zero: float, thi
     return rec
 
 
-def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "closed", max_tokens: int | None = None,
-           thinking: bool = False) -> tuple[list[dict], float]:
+def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "closed", max_tokens: int | None = None) -> tuple[list[dict], float]:
     """Returns (one record per request in trace order, wall seconds)."""
     import httpx
 
@@ -77,7 +74,7 @@ def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "close
                 wait = t_zero + item["arrival_s"] - time.perf_counter()
                 if wait > 0:
                     time.sleep(wait)
-            return one(client, url, item, max_tokens, t_zero, thinking)
+            return one(client, url, item, max_tokens, t_zero)
 
         with ThreadPoolExecutor(concurrency if mode == "closed" else len(items)) as pool:
             out = list(pool.map(go, items))
@@ -86,7 +83,7 @@ def replay(url: str, items: list[dict], concurrency: int = 8, mode: str = "close
 
 def close_out(url: str) -> None:
     """
-    One 1-token request that is NOT greedy. The head plugin leaves such a step to vLLM and writes its counters when it sees
+    One 1-token request that is not greedy. The head plugin leaves such a step to vLLM and writes its counters when it sees
     one, so after this call the counters on disk cover everything served so far. Sent outside every timed window.
     """
     import httpx

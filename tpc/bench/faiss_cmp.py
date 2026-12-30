@@ -1,24 +1,31 @@
 """
-tpc/bench/faiss_cmp.py — PURPOSE
-================================
-Two questions a reader of the retrieval numbers asks first, answered on one GPU in one run:
+The retrieval kernels against FAISS's exact GPU search, on one GPU in one run. Two things are measured:
 
   1. Whose answer? The kernels here are exact against the pinned scorer of tpc/arith.py on a BF16 copy of the embeddings: the
      score is rounded to BF16 and the lower id wins a tie. FAISS's flat index scans the embeddings as they were stored, in FP32.
-     These are different answers. This run counts, per query, how often the pinned scorer's id is NOT the true nearest passage:
-       truth, stored     FP64 scan of the embeddings as stored (what a FAISS user has), lowest id on an exact tie
+     These are different answers. This run counts, per query, how often the pinned scorer's id is not the true nearest passage:
+       truth, stored     FP64 scan of the embeddings as the states file stores them, lowest id on an exact tie
        truth, BF16 copy  FP64 scan of the BF16 copies (isolates the rounding of the score from the rounding of the data)
+     A states file of tpc.bench.embed_beir is already BF16: there the two scans are the same, and FAISS is given those BF16
+     values widened to FP32. `stored_dtype` in the record says which case a run was.
      An id can differ from the truth's without being worse: a corpus with duplicate passages has exact ties, and FAISS does not
      promise the lowest id. So the count that matters is "below the best": the returned passage's true score (FP64, stored
      embeddings) is lower than the best one by more than 1e-12 of it. Where that happens the loss is reported. Numbers, not a gate.
   2. Is it faster than FAISS's exact GPU search (GpuIndexFlatIP with FP32 and with FP16 storage)? Every implementation is timed
-     as a BLOCKING call, host memory in and host memory out, because FAISS cannot be replayed inside a CUDA graph:
+     as a blocking call, host memory in and host memory out, because FAISS cannot be replayed inside a CUDA graph:
        FAISS                 index.search(queries, 1) on numpy arrays
        this package, torch   copy the queries into a GPU buffer, replay a CUDA graph captured once per batch size, copy ids back
      Rounds rotate the order. The CUDA-graph times of tpc.bench.turned exclude the copies and are lower.
 
-The gate: the two-pass and turned kernels return the pinned scorer's id on every searched query through this same blocking
-path. A kernel whose gate fails is not timed. FAISS runs in its own process and environment: see tpc/bench/faiss_child.py.
+The gate: the two-pass kernel (tpc/head/kernel.py) and the turned kernels (tpc/head/turned.py: the first pass in rotated axes
+fitted to data) return the pinned scorer's id on every searched query through this same blocking path. A kernel whose gate
+fails is not timed. `turned-2e` stores the leading 2 groups of 128 fitted axes, with the dimensions inside each group mixed
+(the `e`); `-corpus` marks axes fitted to passages instead of queries. FAISS runs in its own process and environment: see
+tpc/bench/faiss_child.py for the command that builds it.
+
+<states.pt> is {"h": query embeddings [Q, d], "seq": a number per query (queries at or below the median of its distinct values
+only fit the axes, the others are searched), "w": passage embeddings [N, d], "src": a description}. tpc.bench.embed_beir
+writes one as <out>/states.pt, tpc.bench.embeddings with --states.
 
     python -m tpc.bench.faiss_cmp run --cache <states.pt> [--rows 0] [--block-n 256] [--stored 2,3] [--fit queries|corpus] [--m 1,16]
                                       [--rounds 3] [--seconds 3] [--faiss-python .venv-faiss/bin/python] [--tmp cache/faiss_tmp]
@@ -28,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -68,7 +76,7 @@ def run(a) -> int:
     with gpu_lock(), torch.inference_mode():
         d = torch.load(a.cache, map_location="cpu")
         h, seq = d["h"], d["seq"].long()
-        cut = int(seq.unique().median())
+        cut = int(seq.unique().median())                              # queries at or below the median only fit the axes
         n = min(len(d["w"]) if not a.rows else a.rows, SEED_BLOCK * a.block_n) // a.block_n * a.block_n
         w0, x0, fit = d["w"][:n], h[seq > cut], h[seq <= cut].cuda()
         k = w0.shape[1]
@@ -235,21 +243,25 @@ def report(rid: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report"))
-    p.add_argument("--cache")
+    p.add_argument("--cache", help="states file: query embeddings h, passage embeddings w (tpc.bench.embed_beir writes one)")
     p.add_argument("--rows", type=int, default=0, help="use the first this many rows (0 = all the kernel can hold)")
-    p.add_argument("--stored", default="2,3", help="turned kernels to include: groups stored, dimensions mixed")
+    p.add_argument("--stored", default="2,3", help="turned kernels to time: leading groups of 128 fitted axes each one stores, comma separated")
     p.add_argument("--fit", default="queries", choices=("queries", "corpus"), help="what the turned kernels' axes are fitted to")
     p.add_argument("--fit-rows", type=int, default=65536, help="rows sampled for a corpus fit")
-    p.add_argument("--m", default="1,16")
-    p.add_argument("--block-n", type=int, default=256)
-    p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--seconds", type=float, default=3.0)
-    p.add_argument("--faiss-python", default=".venv-faiss/bin/python")
-    p.add_argument("--tmp", default="cache/faiss_tmp", help="where the corpus and queries are written for the FAISS process (inside cache/: never uploaded)")
-    p.add_argument("--run")
+    p.add_argument("--m", default="1,16", help="batch sizes, comma separated")
+    p.add_argument("--block-n", type=int, default=256, help="rows per tile of the kernel's seed stage: it holds up to 4096 x this many rows")
+    p.add_argument("--rounds", type=int, default=3, help="timed rounds per batch size; the order of the implementations rotates")
+    p.add_argument("--seconds", type=float, default=3.0, help="length of each timed window")
+    p.add_argument("--faiss-python", default=".venv-faiss/bin/python", help="Python of the environment that has faiss-gpu (see tpc/bench/faiss_child.py)")
+    p.add_argument("--tmp", default="cache/faiss_tmp", help="where the corpus and queries are written for the FAISS process (cache/ is git-ignored)")
+    p.add_argument("--run", "--run-id", help="report: a run id (default: the latest run)")
     a = p.parse_args()
+    if a.cmd == "run" and not a.cache:
+        p.error("run needs --cache <states.pt>")
+    if a.cmd == "run" and not shutil.which(a.faiss_python):
+        p.error(f"{a.faiss_python} not found: build the FAISS environment first (the command is in tpc/bench/faiss_child.py)")
     raise SystemExit(run(a) if a.cmd == "run" else report(a.run))
 
 

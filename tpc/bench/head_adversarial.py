@@ -1,21 +1,21 @@
 """
-tpc/bench/head_adversarial.py — PURPOSE
-=======================================
-Adversarial correctness test of the Triton output head (tpc/head/kernel.py), carried over from the earlier output-head project.
-The claim under test is that pruning is lossless:
+Adversarial correctness test of the Triton output head (tpc/head/kernel.py). The claim under test is that pruning is lossless:
 
     head(x) == head(x, prune=False)        bit for bit, zero tolerance
 
 `prune=False` rescores every block with the same arithmetic, so any difference is a bound or logic error. Every row is also
-compared with cuBLAS (FP32 scores rounded to BF16, lowest index); a row that differs there is ALWAYS re-run unpruned, so a
+compared with cuBLAS (FP32 scores rounded to BF16, lowest index); a row that differs there is always re-run unpruned, so a
 pruning error cannot hide. Differences that remain are rounding-order effects of a 16-bit head and are only counted.
 
 Parts: real states at batch sizes 1-64; powers-of-two scalings (FP16 range); a token's own quantization error as input (makes
 Cauchy-Schwarz tight); projected near-ties; random, sparse and heavy-tailed inputs; NaN and infinity; small synthetic heads
-(duplicate rows, padding, other K); bound tightness against FP64; mutants the test must catch; determinism and CUDA graphs;
+(duplicate rows, padding, other K); bound tightness against FP64; mutants the test should catch (a survivor is listed in
+`mutants_survived` and does not change the verdict; no recorded run has one); determinism and CUDA graphs;
 leaders at a BF16 rounding midpoint on heads that are exact in int4 (the seed and the rescore may round them differently).
 
-    python -m tpc.bench.head_adversarial --cache <states.pt> [--impl tpc.head.kernel] [--out results/head_adversarial.jsonl]
+    python -m tpc.bench.head_adversarial --cache <states.pt> [--out results/head_adversarial.jsonl]
+
+It took 60 s on the 14,386 states of Qwen3-4B (headadv-20261228-205029-92a38d) and needs at least 1,505 states.
 """
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ import sys
 import time
 
 import torch
+
+from tpc.bench.common import RESULTS, append, environment, gpu_lock, run_id
 
 BF = torch.bfloat16
 
@@ -151,7 +153,7 @@ def synthetic(st, mod, gen):
 def int4_exact_pair(k, gen, dev):
     """
     A 64-token head whose weights are exact in int4, so its bound is far narrower than one BF16 step (on the real head it is dozens of
-    steps wide, which hides rounding errors of the floor). Token 40 leads; token 3, in another block and at a LOWER index, is weaker
+    steps wide, which hides rounding errors of the floor). Token 40 leads; token 3, in another block and at a lower index, is weaker
     by about half a BF16 step at the scores that at_midpoint() produces.
     """
     s = 2.0**-6
@@ -209,11 +211,11 @@ ARITHMETIC = ("max_screen_rounding_over_allowance", "max_ub_shortfall_over_allow
 def tightness(st, name, mod, head, w32, q32, s_tok, xs):
     """
     FP64 check of the certificate itself: ub >= true score for every block, and how much of the bound real errors use. Then three
-    checks of the kernel's arithmetic against FP64 on the TRUE quantized weights, each as a fraction of what is allowed (< 1 passes):
+    checks of the kernel's arithmetic against FP64 on the true quantized weights, each as a fraction of what is allowed (< 1 passes):
       screen     the screen's best score per tile (no bound in it) against the ROUND allowance
-      shortfall  how far ub falls BELOW screen + bound. The unsafe side: only the ROUND allowance may be used, so a bound that the
+      shortfall  how far ub falls below screen + bound. The unsafe side: only the ROUND allowance may be used, so a bound that the
                  kernel understates shows up here
-      excess     how far ub lies ABOVE screen + bound. The safe side, but it costs rescoring: at most the ROUND allowance plus
+      excess     how far ub lies above screen + bound. The safe side, but it costs rescoring: at most the ROUND allowance plus
                  what BOUND_UP adds on purpose (and TF32 rounding a norm up)
     One two-sided number, |ub - (screen + bound)|, cannot tell the safe side from the unsafe one: hence shortfall and excess.
     """
@@ -260,7 +262,7 @@ def tightness(st, name, mod, head, w32, q32, s_tok, xs):
 def mutants(st, mod, head, w32, ar, sets, screen=None):
     """
     Each mutant is a bug the tests must catch. Counts are wrong tokens per input set. `screen` = (q32, s_tok, xs) also runs the
-    FP64 screen check against the TRUE quantized weights: a bug the bound happens to absorb still shows up there.
+    FP64 screen check against the true quantized weights: a bug the bound happens to absorb still shows up there.
     """
     g, e, s = head.g, head.h.e, head.h.s
     cols = torch.arange(32, device="cuda") < g
@@ -300,20 +302,21 @@ def repeatable(st, head, h):
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--cache", required=True)
-    p.add_argument("--impl", default="tpc.head.kernel")
-    p.add_argument("--out")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--cache", required=True, help="states file of tpc.bench.states; the suite needs at least 1,505 states")
+    p.add_argument("--impl", default="tpc.head.kernel", help="module with TwoPassHead, unpack, SUB and GROUP; this repository has one")
+    p.add_argument("--out", default=str(RESULTS / "head_adversarial.jsonl"), help="the record file")
     p.add_argument("--skip-mutants", action="store_true")
     p.add_argument("--exps", default="-100,-40,-24,-20,-17,-14,-8,4,7,8,9,10,12,16,24,60,100", help="powers of two to scale real states by")
     a = p.parse_args()
-    from tpc.bench.common import environment, gpu_lock, run_id
     from tpc.bench.states import load_states
 
     mod = importlib.import_module(a.impl)
     st, t0 = {}, time.time()
     with gpu_lock(), torch.inference_mode():
         h, w, src = load_states(a.cache)
+        if len(h) < 1505:                                               # non_finite reads 24 windows of up to 33 states, 64 apart
+            raise SystemExit(f"{len(h)} states: the suite needs at least 1,505 (capture more questions)")
         n, k = w.shape
         w32, ar = w.float(), torch.arange(n, device="cuda")
         gen = torch.Generator(device="cuda").manual_seed(0)
@@ -348,7 +351,7 @@ def main() -> None:
         repeatable(st, head, h)
         del q32, head
         torch.cuda.empty_cache()
-        # The hardest case for the bound: the input is a token's own quantization error AND its 15 block-mates are zero rows,
+        # The hardest case for the bound: the input is a token's own quantization error and its 15 block-mates are zero rows,
         # so the block's upper bound is that token's alone (no help from a neighbour's larger bound).
         alone = tok[:384]
         w_iso = w.clone()
@@ -385,10 +388,8 @@ def main() -> None:
                "certificate_violations": viol, "differs_from_cublas": sum(v["differs_from_cublas"] for v in fams.values()),
                "screen_rounding_within_allowance": screen_ok, "mutants_survived": survived, "seconds": round(time.time() - t0, 1), "gate": "PASS" if ok else "FAIL"}
     print(json.dumps(summary))
-    if a.out:
-        from tpc.bench.common import append
-
-        append(a.out, {"run_id": run_id("headadv"), "kind": "head_adversarial", "states": src, **summary, **environment(), "parts": st})
+    print("GATE", summary["gate"])
+    append(a.out, {"run_id": run_id("headadv"), "kind": "head_adversarial", "states": src, **summary, **environment(), "parts": st})
     sys.exit(not ok)
 
 

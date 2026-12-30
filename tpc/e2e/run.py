@@ -1,22 +1,24 @@
 """
-tpc/e2e/run.py — PURPOSE
-========================
 End-to-end latency and answer accuracy of vLLM 0.35.0 with different output heads, on a fixed request trace.
 
   stock         vllm serve <model>                 the head vLLM ships: a full BF16 matmul over the vocabulary, then its sampler
   two-pass      the same with TPC_HEAD=1           tpc/head/plugin/ swaps in the Triton two-pass head for plain greedy batches
-  marlin-int4   the same with TPC_HEAD=marlin-int4 COMPARISON ARM, NOT EXACT: vLLM's Marlin INT4 GEMM over a round-to-nearest
-                                                   4-bit copy of the head, through the same plugin short cut. It may pick
+  two-pass-target  the same with TPC_HEAD=two-pass-target, for runs with a draft model (--serve-args '--speculative-config ...'):
+                                                   the two-pass head on the target model only; the draft model keeps vLLM's
+                                                   head. `two-pass` replaces both, so the pair separates the two effects
+  marlin-int4   the same with TPC_HEAD=marlin-int4 comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest
+                                                   4-bit copy of the head, through the same plugin shortcut. It may pick
                                                    another token, which is why its answers are scored
-  marlin-int4-gptq  the same kernel over a CALIBRATED 4-bit copy (GPTQ on captured hidden states, tpc/bench/int4_gptq.py):
+  marlin-int4-gptq  the same kernel over a calibrated 4-bit copy (GPTQ on captured hidden states, tpc/bench/int4_gptq.py):
                                                    the fair INT4 baseline. Still approximate. Needs --int4 or
                                                    cache/head_int4_gptq_<model>.pt
-  bf16-direct   the same with TPC_HEAD=bf16        CONTROL: the plain BF16 matmul and argmax through the same short cut, to
+  bf16-direct   the same with TPC_HEAD=bf16        control: the plain BF16 matmul and argmax through the same shortcut, to
                                                    separate what a kernel saves from what skipping vLLM's sampler saves
 
 Each run gets a fresh server. The order of the arms rotates from round to round, so drift hits all alike. Per request the
-client records TTFT and TPOT (tpc/e2e/client.py); inside the server a timer plugin records every decode step on the GPU's
-clock. A head only shortens the decode step, so expect TPOT to move and TTFT (mostly prompt processing) to stay.
+client records TTFT and TPOT (tpc/e2e/client.py); inside the server a timer plugin (tpc/head/step_timer/) times every decode
+step with CUDA events, on the GPU and not on the host. A head only shortens the decode step, so expect TPOT to move and TTFT
+(mostly prompt processing) to stay.
 
 Checks made before any timing is read, and stored in the record:
   no request failed;   a plugin arm really used its head: the plugin's counters are read after the warm-up and after the
@@ -29,13 +31,13 @@ correctness and accuracy and are never timed. The answers of a verify run come f
   Check A, a number, never pass or fail: how many compared tokens differ from vLLM's own head. It is printed and recorded for
       every verify arm. It cannot be demanded to be zero: vLLM's matmul adds the same products in another order, and a score
       next to a rounding midpoint can round the other way (docs/METHOD.md, "The serving gate").
-  Check B, the gate, for the arms whose promise is the pinned native scorer (two-pass): every token that differed is scored
+  Check B, the gate, for the arms whose promise is the pinned native scorer (two-pass, two-pass-target): every token that differed is scored
       again on the CPU with the arithmetic of tpc/arith.py (exact products, fixed tree sum, one rounding to the native type,
       lower id on a tie). GATE PASS only if the arm's head returned the pinned scorer's token in every one of them, and only
       if every differing token was saved: the plugin keeps a limited number of cases, and a run with more differing tokens
       than saved cases is GATE FAIL, never a pass on a sample. Without the head weights (--cache, by default
       cache/states_<model>.pt) the gate is GATE NOT RUN, which also ends the command with an error.
-      marlin-int4 is approximate and bf16-direct is vLLM's own arithmetic: for those the count of Check A is the result.
+      The marlin-int4 arms are approximate and bf16-direct is vLLM's own arithmetic: for those the count of Check A is the result.
 
 The gate runs on the CPU after the last server has stopped and the GPU lock and clock are released, so it cannot touch a timed
 run. Timed runs never compute a second head and never save cases: all of that sits behind TPC_HEAD_VERIFY=1 in the plugin.
@@ -45,8 +47,13 @@ When the trace has reference answers, every run is also scored (tpc/e2e/score.py
     python -m tpc.e2e.run run --model Qwen/Qwen3-4B [--trace traces/gsm8k_200.jsonl] [--requests 64] [--concurrency 8] [--rounds 2]
                               [--max-tokens 256] [--arms stock,two-pass] [--verify | --verify-arms two-pass,marlin-int4]
                               [--cache cache/states_qwen3-4b.pt]
+    python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --arms stock,two-pass,marlin-int4,bf16-direct --verify
+    python -m tpc.e2e.run run --model Qwen/Qwen3-4B --arms stock,two-pass-target,two-pass --verify-arms two-pass \
+        --serve-args '--speculative-config {"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}'   # with a draft model
     python -m tpc.e2e.run replay --run <verify run id> [--cache <states file>]     # the gate again, on a recorded verify run (CPU)
     python -m tpc.e2e.run report [--series <id>]
+
+how-to-repro.md lists the exact command behind every recorded series.
 """
 from __future__ import annotations
 
@@ -155,13 +162,14 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
                             (not verify and bool(power.get("on_battery_samples")),          # a verify run is not timed: battery does not matter
                              f"on battery for {power.get('on_battery_samples')} of {power['monitor_samples']} samples: the timing is not evidence"),
                             (bool(head) and not window["two_pass_rows"], f"the {arm} server never used its head")) if bad]
+    ttft, tpot = [r["ttft_ms"] for r in good], [r["tpot_ms"] for r in good if r["tpot_ms"] is not None]     # empty when every request failed
     rec = {"run_id": rid, "series": series, "kind": "e2e", "arm": arm, "head": st.get("head") or ("stock" if not head else arm), "verify": verify,
            "round": rnd, "valid": not why, "why_invalid": why, "model": a.model, "requests": len(recs), "concurrency": a.concurrency, "mode": a.mode,
-           "max_tokens": a.max_tokens, "serve_args": a.serve_args, "trace": trace.name, "trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
+           "max_tokens": a.max_tokens, "serve_args": a.serve_args, "max_model_len": a.max_model_len, "gpu_memory": a.gpu_memory, "trace": trace.name, "trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
            "startup_s": round(startup_s, 1), "wall_s": wall, "output_tokens": tokens, "tokens_per_s": tokens / wall, "clock_locked_mhz": a.clock,
            "kv_cache_tokens": int(kv.group(1).replace(",", "")) if kv else None,
-           **{f"ttft_ms_{k}": v for k, v in quantiles([r["ttft_ms"] for r in good]).items()},
-           **{f"tpot_ms_{k}": v for k, v in quantiles([r["tpot_ms"] for r in good if r["tpot_ms"] is not None]).items()},
+           **({f"ttft_ms_{k}": v for k, v in quantiles(ttft).items()} if ttft else {}),
+           **({f"tpot_ms_{k}": v for k, v in quantiles(tpot).items()} if tpot else {}),
            "decode_steps": len(period), "step_ms_median": median(period) if period else None,
            "step_ms_p95": quantiles(period)["p95"] if period else None,
            "two_pass_steps": window["two_pass_steps"], "fallback_steps": window["fallback_steps"], "head_rows": window["two_pass_rows"],
@@ -349,7 +357,7 @@ def report(series: str | None) -> None:
           f"{r0.get('trace', TRACE.name)}, {r0['mode']} loop, concurrency {r0['concurrency']}, up to {r0['max_tokens'] or 'trace'} tokens")
     timed = [r for r in rows if not r["verify"]]
     arms = [x for x in ARMS if any(r["arm"] == x and r["valid"] for r in timed)]
-    print(f"{'arm':<12} {'runs':>4} {'TTFT p50':>9} {'TTFT p95':>9} {'TPOT p50':>9} {'TPOT p95':>9} {'step ms':>8} {'tok/s':>7} {'KV tokens':>10}   tokens from the arm's head")
+    print(f"{'arm':<17} {'runs':>4} {'TTFT p50':>9} {'TTFT p95':>9} {'TPOT p50':>9} {'TPOT p95':>9} {'step ms':>8} {'tok/s':>7} {'KV tokens':>10}   tokens from the arm's head")
     mid = {}
     for arm in arms:
         sel = [r for r in timed if r["arm"] == arm and r["valid"]]
@@ -366,15 +374,17 @@ def report(series: str | None) -> None:
                     f"{sum(r['output_tokens'] for r in sel)} tokens), {sum(r['fallback_steps'] or 0 for r in sel)} steps fell back")
         else:                                                         # records made before the counters were final
             used = f"at least {sum(r['two_pass_steps'] or 0 for r in sel)} steps, {sum(r['fallback_steps'] or 0 for r in sel)} fell back"
-        print(f"{arm:<12} {len(sel):>4} {m['ttft_ms_p50']:>9.1f} {m['ttft_ms_p95']:>9.1f} {m['tpot_ms_p50']:>9.3f} {m['tpot_ms_p95']:>9.3f} {step} "
+        print(f"{arm:<17} {len(sel):>4} {m['ttft_ms_p50']:>9.1f} {m['ttft_ms_p95']:>9.1f} {m['tpot_ms_p50']:>9.3f} {m['tpot_ms_p95']:>9.3f} {step} "
               f"{m['tokens_per_s']:>7.0f} {'/'.join(map(str, kv)) or 'n/a':>10}   {used}")
     for base, arm in [("stock", x) for x in arms if x != "stock"] + [("marlin-int4", "two-pass"), ("bf16-direct", "two-pass")]:
         if base in mid and arm in mid:
             print(_compare(timed, mid, base, arm))
     if arms and min(len([r for r in timed if r["arm"] == arm and r["valid"]]) for arm in arms) < 2:
         print("  ONE run per arm: the run-to-run spread is unknown, so treat these changes as indications only")
-    if "marlin-int4" in arms:
-        print("  marlin-int4 is an approximate head and may pick another token. bf16-direct is a control, not a product.")
+    if any(x.startswith("marlin-int4") for x in arms):
+        print("  The marlin-int4 arms are approximate heads and may pick another token.")
+    if "bf16-direct" in arms:
+        print("  bf16-direct is a control: vLLM's own arithmetic through the plugin's path.")
     same = lambda x, y: sum(x["answers"][i] == y["answers"].get(i) for i in x["answers"])               # noqa: E731
     pairs = {f"stock against {arm}": [(x, y) for x in timed for y in timed if x["arm"] == "stock" and y["arm"] == arm and x["round"] == y["round"]]
              for arm in arms if arm != "stock"}
@@ -420,7 +430,7 @@ def report(series: str | None) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=("run", "report", "replay"))
     p.add_argument("--run", help="replay: the id of a recorded verify run")
     p.add_argument("--cache", help="states file with the served model's head weights, for the gate (default: cache/states_<model>.pt)")
@@ -428,19 +438,20 @@ def main() -> None:
     p.add_argument("--trace", default=str(TRACE))
     p.add_argument("--requests", type=int, default=64)
     p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--mode", choices=("closed", "open"), default="closed")
-    p.add_argument("--rounds", type=int, default=2)
-    p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--mode", choices=("closed", "open"), default="closed",
+                   help="closed: --concurrency requests in flight at all times; open: each request sent at its arrival_s of the trace")
+    p.add_argument("--rounds", type=int, default=2, help="timed runs per arm; the order of the arms rotates")
+    p.add_argument("--max-tokens", type=int, default=256, help="token limit per request; 0 uses the limit stored with each trace item")
     p.add_argument("--max-model-len", type=int, default=4096)
     p.add_argument("--gpu-memory", type=float, default=0.85)
     p.add_argument("--serve-args", default="", help="extra arguments for `vllm serve`, in one string")
     p.add_argument("--port", type=int, default=8011)
-    p.add_argument("--clock", type=int)
+    p.add_argument("--clock", type=int, help="pin the graphics clock at this many MHz for all arms (passwordless sudo nvidia-smi); released when the run ends")
     p.add_argument("--arms", default="stock,two-pass", help=f"timed arms, comma separated, from {','.join(HEAD)}")
     p.add_argument("--verify", action="store_true", help="the same as --verify-arms two-pass")
     p.add_argument("--verify-arms", default="", help="arms that get one extra, untimed run with vLLM's own head alongside")
     p.add_argument("--int4", help="the calibrated 4-bit copy for the marlin-int4-gptq arm (default: cache/head_int4_gptq_<model>.pt)")
-    p.add_argument("--series")
+    p.add_argument("--series", help="report: the id of a recorded series (default: the latest)")
     a = p.parse_args()
     if a.cmd == "report":
         return report(a.series)

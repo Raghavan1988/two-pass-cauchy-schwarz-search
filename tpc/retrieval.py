@@ -1,13 +1,11 @@
 """
-tpc/retrieval.py — PURPOSE
-==========================
 Exact maximum-inner-product search over stored embeddings: the same two passes, outside language models.
 
     index = build(corpus)                 corpus [N, d], FP32 or BF16
     index.search(queries, k)              the exact top-k of queries @ corpus.T, with counts of native scores needed
     index.reference(queries, k)           the full native scan it must equal
 
-Here the scan can be most of the job, where an output head is a small part of a decode step. Whether it pays depends on the
+Here the scan can be most of the job, whereas an output head is a small part of a decode step. Whether it pays depends on the
 data: when a query's best matches stand clear of the rest, almost every row is ruled out; when scores crowd together, most rows
 must be re-scored. `synthetic()` has a knob for exactly that, and its results say nothing about any real corpus.
 
