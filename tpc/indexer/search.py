@@ -53,9 +53,20 @@ class IndexerIndex:
         """The full native scan: ids [M, k], best first, -1 padded."""
         return select.reference(lambda m, ids: self.native(q[m:m + 1], w[m:m + 1], ids)[0], len(q), self.n, k, valid=valid, device=self.keys.device)
 
+    def screen(self, q, w) -> cert.Screen:
+        """The first pass and what the certificates need from it. A subclass with another first pass overrides this."""
+        return cert.screen(q, w, self.proxy, self.hat, self.gain)
+
+    @property
+    def row_bytes(self) -> float:
+        """First-pass bytes per key in a packed layout."""
+        return self.proxy.screen_bytes / self.n
+
+    extra_bytes = 0                                                   # first-pass bytes read once per query, not once per key
+
     def bounds(self, q, w, bound: str = "joint"):
         """(lo, hi, ok) for every key, rounded like a native score."""
-        s = cert.screen(q, w, self.proxy, self.hat, self.gain)
+        s = self.screen(q, w)
         lo, hi = cert.independent(s)
         kind = cert.pick(bound, s)
         if kind != "independent":
@@ -73,7 +84,7 @@ class IndexerIndex:
         parts = []
         for i in range(0, len(q), rows):
             qc, wc = q[i:i + rows], w[i:i + rows]
-            s = cert.screen(qc, wc, self.proxy, self.hat, self.gain)
+            s = self.screen(qc, wc)
             kind, tighten = cert.pick(bound, s), None
             lo, hi = cert.independent(s)
             if kind != "independent" and joint_on == "all":
@@ -100,7 +111,7 @@ class IndexerIndex:
 
     def bytes_per_key(self, key_format: str) -> tuple[float, float]:
         """(native bytes, first-pass bytes) per key in a packed layout."""
-        return self.d * KEY_BYTES[key_format], self.proxy.screen_bytes / self.n
+        return self.d * KEY_BYTES[key_format], self.row_bytes
 
 
 def synthetic(preset: Preset, n: int, m: int, seed: int = 0, structure: float = 0.0, topics: int = 64, device: str = "cpu"):

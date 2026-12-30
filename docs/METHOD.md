@@ -202,6 +202,11 @@ error vector `e = k − k̂`. With the first-pass dots `a_h` and per-head radii 
 
 Because `‖Σ w_h q_h‖ ≤ Σ ‖w_h q_h‖`, the joint bounds are never wider than the independent one. A test checks this.
 
+Each radius `ρ_h` has a rounding part `ε_h = 1.01 · d · 2⁻²⁴ · ‖q_h‖ · ‖k̂‖ + d · 2⁻¹⁴⁸` for the FP32 first-pass dot (any
+order of summation, and products that underflow). The joint bounds add `Σ w_h ε_h` over the heads they combine. Until
+2026-12-29 the underflow allowance `d · 2⁻¹⁴⁸` was added to `ρ_h` only and was missing from the joint bounds; it is now
+part of `ε_h`. The gap could only matter for products near 10⁻⁴⁵, and no failing case was found, but it was not covered.
+
 Two facts about the published indexers shaped this, both read from source on 2026-12-28:
 
 - **DeepSeek's head weights can be negative.** They come from a plain linear layer. A bound that assumes non-negative
@@ -326,3 +331,62 @@ group, or of the residual is caught. On a GPU: the kernel returns the id of the 
 matrices at batch sizes 1 to 17, exact duplicates go to the lower id, and a kernel whose error columns are zeroed
 returns wrong ids.
 
+### Turned axes for indexer scores
+
+`tpc/indexer/turned.py` puts the first pass of section 9 under the bounds of section 6. The native scorer and the
+second pass are those of the indexer: survivors are scored with the original queries and keys.
+
+**Per head.** With `V` any `d × d` matrix, `u` the stored FP64 numbers `k V`, `û` their low-bit copy, `z_h = Vᵀq_h` and
+`z̃_h` the FP32 numbers the first pass uses for it, the identity of section 9 gives for every head
+
+```
+q_h · k  =  z̃_h · û  +  z̃_h · (u − û)  +  (z_h − z̃_h) · u  +  q_h · (k − V u)
+```
+
+So the computed first-pass dot `a_h` is within `ρ_h = Σ_g ‖z̃_hg‖ · ‖u_g − û_g‖ + ε_h` of `q_h · k`, with
+
+```
+ε_h  =  1.01 · d · 2⁻²⁴ · ‖z̃_h‖ · ‖û‖  +  ‖z_h − z̃_h‖ · ‖u‖  +  ‖q_h‖ · ‖k − V u‖  +  d · 2⁻¹⁴⁸
+```
+
+The four parts are the FP32 dot in any order, turning the query in floating point, the residual of `V u` against `k`
+(each bounded as in the table of section 9), and products that underflow. That is the form section 6 starts from:
+a radius per group and a remainder per head. The `independent` bound follows as before.
+
+**Jointly.** Turning is linear, so for a set `S` of heads with weights `w_h ≥ 0`
+
+```
+Σ_S w_h (q_h · k)  =  Σ_S w_h (z̃_h · û)  +  (Σ_S w_h z̃_h) · (u − û)  +  Σ_S w_h [(z_h − z̃_h) · u + q_h · (k − V u)]
+```
+
+| Term | Bound |
+|---|---|
+| `Σ_S w_h (z̃_h · û)` against `Σ_S w_h a_h` | `Σ_S w_h` times the first and last part of `ε_h` |
+| `(Σ_S w_h z̃_h) · (u − û)` | `Σ_g ‖(Σ_S w_h z̃_h)_g‖ · ‖u_g − û_g‖`: Cauchy–Schwarz per group on the summed turned query, where heads that point apart cancel |
+| the bracket | `Σ_S w_h` times the second and third part of `ε_h` (triangle inequality: these terms are rounding-sized, so nothing is gained by bounding them jointly) |
+
+Together: `|Σ_S w_h (q_h · k) − a_S| ≤ Σ_g ‖z̃_Sg‖ · ‖u_g − û_g‖ + Σ_S w_h ε_h`, which is exactly what `joint_subsets`
+computes when it is given the turned queries, the turned radii and `ε_h`. `joint_active` uses the same three inputs
+(the Gram matrix of the turned heads per group, the radii, and `ε_h` for the surely-active heads) and holds for the
+same reason. `finish` adds the rounding of the native sum from the original norms, as before. The three bound
+functions of `tpc/indexer/certificates.py` are used as they are: `TurnedIndexerIndex.screen` fills the same `Screen`.
+
+Nothing is assumed about `V`, and a group with 0 bits has its whole length `‖u_g‖` as radius. Keys with a gain are
+not supported in turned axes.
+
+**Bytes.** Counted like the plain copy (`tpc/quantize.py`): codes, an FP16 scale per stored group, one byte per
+radius for every group, and one byte for each of the four norms a key carries (`‖k‖`, `‖û‖`, `‖u‖`, `‖k − V u‖`; the
+plain copy has two). The matrix is read once per query: `4 d²` bytes with FP32 entries, `2 d` for a reordering.
+
+**Tests** (`tests/test_indexer_turned.py`): the interval encloses the native score under all three bounds for axes
+fitted to queries, to keys and to both, for reordered dimensions, the identity, a random matrix that is not a
+rotation, an ill-conditioned one, one stored in single precision, the zero matrix and a matrix scaled by 300; for
+bit plans from "nothing stored" to 8 bits; for 12 heads with signed weights; for heads that point along the copy's
+own error and heads that live entirely in groups that are not stored; at query scales from 2⁻⁶⁰ to 2⁶⁰. The search
+returns the native top-k for k = 1, 5, 32, N and above N in all four configurations, with exact copies going to
+the lower id, with masks and short prefixes, and with queries that cannot be certified. Removing the radius of the
+groups that are not stored, of the stored groups, or the residual is caught.
+
+**Measured** on queries and keys captured from Qwen4-35B-A3B (`indexerturned-20261229-195955-4bbdbd`, 1,920 rows): the same blocks as the native
+scan on every row in every setting, and 1.046× the bytes of the best plain first pass. The bound is sound and, on
+this indexer, of no use: the README has the table.

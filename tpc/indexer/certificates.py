@@ -81,8 +81,10 @@ def screen(q: torch.Tensor, w: torch.Tensor, proxy: Proxy, hat: torch.Tensor, ga
     a = (q.float().reshape(m * h, d) @ hat.t()).reshape(m, h, -1).double()
     qg, qn = group_norms(q, proxy.bound_group)
     radius = proxy.radius.double()
-    eps = 1.01 * d * SCREEN_UNIT * qn[..., None] * proxy.hnorm.double()[None, None, :]
-    rho = (qg @ radius.t() + eps) * (1 + 2.0**-30) + d * 2.0**-148
+    # eps: the FP32 screen dot in any order, and its products that underflow. The joint bounds sum eps over heads, so the
+    # underflow allowance has to be inside it (until 2026-12-29 it was added to rho only, which the joint bounds do not read).
+    eps = 1.01 * d * SCREEN_UNIT * qn[..., None] * proxy.hnorm.double()[None, None, :] + d * 2.0**-148
+    rho = (qg @ radius.t() + eps) * (1 + 2.0**-30)
     slack = native_error(d, h) * (w.double().abs() * qn).sum(1)[:, None] * proxy.wnorm.double()[None, :]
     return Screen(a, rho, eps, w.double(), q.double(), qg, radius, slack, None if gain is None else gain.double(), proxy.bound_group)
 
