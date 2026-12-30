@@ -1,29 +1,51 @@
 """
-cloud/modal_jobs.py — PURPOSE
-=============================
-Single studies on a Modal GPU that are too large or too slow for the laptop. Every one of them costs real money: each run needs
-the user's go-ahead with its expected cost (AGENTS.md, rule 14).
+Single studies on a Modal GPU that are too large or too slow for a 16 GB laptop GPU. Every one of them costs real money: the GPU
+is billed for as long as the job runs, up to its --minutes limit, so check the GPU's current price before starting one.
+Account setup is as in cloud/modal_app.py (`modal setup`; no other credential is read).
 
-    modal run cloud/modal_jobs.py::retrieval [--rows 1048576] [--gpu L40S] [--minutes 100]
-        Embeds a public retrieval set on the GPU, then runs the retrieval work study, the top-1 kernel timing and the certified
-        turned-axes study on it. Data: CAPTURED embeddings of a public set, made and kept on Modal, never uploaded from here.
+    modal run --detach cloud/modal_jobs.py::retrieval [--rows 1048576] [--gpu L40S] [--minutes 100]
+        Embeds BEIR Natural Questions (BeIR/nq) with sentence-transformers/all-mpnet-base-v2 on the GPU, then runs the retrieval
+        work study, the top-1 kernel timing and the study of a first pass in rotated ("turned") axes on it. Data: captured
+        embeddings of a public set, made and kept on Modal.
 
-    modal run --detach cloud/modal_jobs.py::faiss [--rows 1048576] [--gpu L40S]
-        FAISS's exact GPU search (GpuIndexFlatIP, FP32 and FP16 storage) against the kernels here on the stored embeddings, with the
-        meter check and the turned kernel fitted to queries and to the corpus. FAISS runs in an environment of its own in the image.
+    modal run --detach cloud/modal_jobs.py::turned [--rows 1048576] [--gpu L40S] [--minutes 60]
+        The kernel with its first pass in turned axes (tpc.bench.turned) on the embeddings an earlier `retrieval` run stored:
+        its tests first, then gate, work and time.
+
+    modal run --detach cloud/modal_jobs.py::faiss [--rows 1048576] [--gpu L40S] [--minutes 45]
+        FAISS's exact GPU search (GpuIndexFlatIP, FP32 and FP16 storage) against the kernels here on the stored embeddings, with
+        the check of the GPU's power reading (tpc.bench.power_check) and the turned kernel fitted to queries and to the corpus.
+        FAISS runs in an environment of its own in the image.
+
+    modal run --detach cloud/modal_jobs.py::spec [--model Qwen/Qwen3-4B] [--draft Qwen/Qwen3-0.6B] [--gpu L40S] [--minutes 120]
+        Speculative decoding in vLLM with a draft model (tpc.e2e.run): vLLM's own head, two-pass on verification only, two-pass
+        on both heads, then the verify gates.
 
     modal run --detach cloud/modal_jobs.py::qsa_fetch                      # no GPU: weights, tokenizer and documents into the Volume
-    modal run --detach cloud/modal_jobs.py::qsa_capture [--docs 3] [--gpu H200]
+    modal run --detach cloud/modal_jobs.py::qsa_capture [--docs 3] [--gpu H200] [--minutes 55]
         The tensors a learned sparse-attention indexer scores (tpc.bench.indexer_capture), from Qwen/Qwen4-35B-A3B on long public
-        documents. That model needs a newer transformers than requirements.lock has, so these two run in an image of their own with
-        its own pins (QSA_PINS). The captured tensors stay in the Volume: `modal volume get tpc-work qsa/<name> cache/qsa/`.
+        documents ("qsa" is this repository's short name for Qwen's sparse attention). That model needs a newer transformers
+        than requirements.lock has, so these two run in an image of their own with its own pins (QSA_PINS). The captured tensors
+        stay in the Volume: `modal volume get tpc-work qsa/<name> cache/qsa/`.
 
-Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/, results/ or private notes.
-Brought back: results/cloud/<name>/ with the result records and logs. Embeddings stay in the Modal Volume `tpc-work`.
-The image and its check against requirements.lock are those of cloud/modal_app.py.
+What the jobs took when they were run for the results in this repository (the sum of the step times in
+results/cloud/<job>/steps.json; image build and container start come on top):
 
-A job must outlive its client: on 2026-12-29 the laptop crashed and took a run with it. So start a job with `modal run --detach`,
-and every job also writes what it returns to the Volume (`results/<name>.json`). If the client is gone when the job ends:
+    retrieval     L40S       970 s   modal-retrieval-l40s-20261229-125416
+    turned        L40S       555 s   modal-turned-l40s-20261229-140443
+    faiss         L40S     1,140 s   modal-faiss-l40s-20261229-170931
+    spec          L40S     2,063 s   modal-spec-l40s-20261229-141750
+    qsa_fetch     no GPU     359 s   modal-qsa-fetch-20261229-193814 (113.7 GB of weights into the Volume `tpc-hf-cache`)
+    qsa_capture   H200       170 s   modal-qsa-h200-20261229-195337
+
+Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/ or results/.
+Brought back: results/cloud/<name>/ with the result records and logs. Embeddings stay in the Modal Volume `tpc-work`; both
+Volumes stay in your workspace until you delete them (`modal volume delete tpc-work`, `modal volume delete tpc-hf-cache`).
+The image and its check against requirements.lock are copies of those in cloud/modal_app.py, so that each file runs on its own.
+
+A job must outlive its client: a client machine that crashes takes a non-detached run with it. So start a job with
+`modal run --detach`, and every job also writes what it returns to the Volume (`results/<name>.json`). If the client is gone
+when the job ends:
 
     modal run cloud/modal_jobs.py::fetch --name <name>      # the name is printed at the start; `modal volume ls tpc-work results`
 """
@@ -88,7 +110,8 @@ image = with_repo(base)
 FAISS_PY = "/opt/faiss/bin/python"
 faiss_image = with_repo(base.run_commands("python -m venv /opt/faiss", f"{FAISS_PY} -m pip install --no-cache-dir faiss-gpu==1.16.1 numpy==2.3.5"))
 # Qwen4-35B-A3B loads from transformers 5.26 on; requirements.lock has 5.25.1 for vLLM 0.35.0. The capture only observes the model,
-# so it gets these pins, the ones `.venv-qsa/` was tested with, and nothing of this image is compared with the locked one.
+# so it gets these pins, the ones the local capture environment was tested with (tests/test_indexer_capture.py), and nothing of
+# this image is compared with the locked one.
 QSA_PINS = ("torch==2.14.0", "transformers==5.27.1", "accelerate==1.16.0", "huggingface-hub==2.8.0", "hf-xet==1.8.2", "safetensors==0.8.0",
             "tokenizers==0.23.3", "numpy==2.6.0")
 qsa_image = with_repo(modal.Image.debian_slim(python_version="3.12").uv_pip_install(*QSA_PINS))
@@ -131,9 +154,9 @@ def collect(log: dict) -> dict:
     import json
 
     out = pathlib.Path(REMOTE, "results")
-    keep = [p for p in out.rglob("*") if p.is_file() and p.suffix in (".jsonl", ".json") and p.stat().st_size < 8 << 20] if out.exists() else []
+    files = [p for p in out.rglob("*") if p.is_file() and p.suffix in (".jsonl", ".json") and p.stat().st_size < 8 << 20] if out.exists() else []
     text = log.pop("_text", {})
-    return {"files": {**{str(p.relative_to(out)): p.read_text(errors="replace") for p in keep}, **text, "steps.json": json.dumps(log, indent=1)},
+    return {"files": {**{str(p.relative_to(out)): p.read_text(errors="replace") for p in files}, **text, "steps.json": json.dumps(log, indent=1)},
             "exit_code": int(any(v["exit_code"] for v in log.values()))}
 
 
@@ -233,13 +256,13 @@ def qsa_fetch_job(model: str, tokens: int, docs: int, name: str) -> dict:
 
     t0 = time.time()
     path = pathlib.Path(snapshot_download(model, max_workers=16))
-    size = sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-    print(f"{model}: {size / 1e9:.1f} GB in {time.time() - t0:.0f} s at {path}", flush=True)
+    size, took = sum(p.stat().st_size for p in path.rglob("*") if p.is_file()), round(time.time() - t0, 1)
+    print(f"{model}: {size / 1e9:.1f} GB in {took:.0f} s at {path}", flush=True)
     step("documents", ["tpc.bench.indexer_capture", "docs", "--model", model, "--tokens", str(tokens), "--docs", str(docs), "--out", "/tmp/qsa_docs"], env, log)
     hf_cache.commit()
     step("offline", ["tpc.bench.indexer_capture", "docs", "--model", model, "--tokens", str(tokens), "--docs", str(docs), "--out", "/tmp/qsa_docs"],
          {**env, "HF_HUB_OFFLINE": "1"}, log)
-    log["download"] = {"exit_code": 0, "seconds": round(time.time() - t0, 1), "command": f"snapshot_download({model}): {size} bytes"}
+    log["download"] = {"exit_code": 0, "seconds": took, "command": f"snapshot_download({model}): {size} bytes"}
     return keep(collect(log), name)
 
 
@@ -302,7 +325,8 @@ def bring_back(res: dict, name: str, t0: float, gpu: str) -> None:
 
 def sha() -> str:
     s = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
-    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "tpc", "cloud", "tests", "traces", "pyproject.toml",
+                            "requirements.lock"], capture_output=True, text=True).stdout.strip()      # as tpc.bench.common.git_sha
     return s + ("-dirty" if dirty else "")
 
 

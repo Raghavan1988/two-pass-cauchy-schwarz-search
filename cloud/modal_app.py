@@ -1,16 +1,21 @@
 """
-cloud/modal_app.py — PURPOSE
-============================
 Runs the platform-neutral suite (tpc/bench/suite.py) on one Modal GPU and brings the result files back.
 
-    modal run cloud/modal_app.py                                  smoke test on an L4 with Qwen3-0.6B: minutes, well under $1
+    modal run cloud/modal_app.py                                  smoke test on an L4 with Qwen3-0.6B
     modal run cloud/modal_app.py --e2e                            the same, plus vLLM with and without the two-pass head
     modal run cloud/modal_app.py --tier full --model Qwen/Qwen3-4B --gpu L40S --e2e --minutes 120
-                                                                  a full run: real money, decide before you start it
+                                                                  a full run: up to --minutes of that GPU
 
-Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/ (captured tensors), results/ or private notes.
-Kept on Modal: one Volume with the Hugging Face download cache (`tpc-hf-cache`), so models are fetched once.
-Brought back: results/cloud/<run id>/ on this machine. Records carry platform "modal" and the GPU's name.
+The GPU is billed for as long as the function runs, so check its current price first. The smoke suite with --e2e took 616 s
+on an L4 (suite-20261229-162227-5423bf, of which 334 s were the e2e step); the image build and the model download come on top.
+
+Before the first run: a Modal account and `modal setup` (the client is installed with requirements.lock). Nothing else is read
+from your environment. The default models are public, so no Hugging Face token is needed.
+
+Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/ (captured tensors) or results/.
+Kept on Modal: the app `tpc-bench` and one Volume with the Hugging Face download cache (`tpc-hf-cache`), so models are fetched
+once. The Volume stays in your workspace until you delete it: `modal volume delete tpc-hf-cache`.
+Brought back: results/cloud/modal-<gpu>-<date>-<time>/ on this machine. Records carry platform "modal" and the GPU's name.
 
 The image installs requirements.lock, every package at its exact version (all but the Modal client, which Modal supplies), and
 the function compares the installed versions with the lock before anything runs: a difference stops the run. torch 2.14 is a
@@ -101,7 +106,8 @@ def suite(tier: str, model: str, e2e: bool, skip: str, git_sha: str) -> dict:
 @app.local_entrypoint()
 def main(tier: str = "smoke", model: str = "Qwen/Qwen3-0.6B", gpu: str = "L4", e2e: bool = False, skip: str = "", minutes: int = 30):
     sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
-    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "tpc", "cloud", "tests", "traces", "pyproject.toml",
+                            "requirements.lock"], capture_output=True, text=True).stdout.strip()      # as tpc.bench.common.git_sha
     t0 = time.time()
     res = suite.with_options(gpu=gpu, timeout=minutes * 60).remote(tier, model, e2e, skip, sha + ("-dirty" if dirty else ""))
     dest = ROOT / "results" / "cloud" / time.strftime(f"modal-{gpu.lower()}-%Y%m%d-%H%M%S")

@@ -1,8 +1,6 @@
-# Private research brief: stays local, never committed.
-Certified_Precision_Adaptive_QSA_Implementation.md
-
 # Environments and caches
 .venv/
+.venv-cpu/
 .venv-faiss/
 .venv-qsa/
 __pycache__/
@@ -13,7 +11,7 @@ __pycache__/
 build/
 dist/
 
-# Captured tensors, model states and other bulky or private inputs
+# Captured tensors, model states and other bulky inputs
 cache/
 *.pt
 *.safetensors

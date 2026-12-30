@@ -12,7 +12,7 @@ nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
   TPC_HEAD=marlin-int4-gptq  comparison arm, not exact: the same kernel and layout over a calibrated 4-bit copy (GPTQ on captured
                              hidden states, built by tpc/bench/int4_gptq.py). TPC_HEAD_INT4=<file> names the copy. The plugin
                              refuses a copy whose scales are not those of the served weights
-  TPC_HEAD=bf16              COMPARISON ARM: the plain BF16 matmul and argmax through the same short cut past vLLM's sampler,
+  TPC_HEAD=bf16              comparison arm: the plain BF16 matmul and argmax through the same short cut past vLLM's sampler,
                              to separate what the kernel saves from what skipping the sampler saves
 
 Only the last step of decoding changes: hidden states -> token. It is used when every request in the batch is plain greedy:

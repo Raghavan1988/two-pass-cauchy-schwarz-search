@@ -1,11 +1,12 @@
-# Project metadata and pytest settings. Exact versions for a full install are in requirements.lock.
+# Project metadata and pytest settings. The tested environment is requirements.lock (Python 3.12, Linux): the looser bounds
+# below were not tested.
 [project]
 name = "two-pass-cauchy-schwarz-search"
 version = "0.1.0"
 description = "Exact top-k selection with a low-bit first pass, a Cauchy-Schwarz bound and a native second pass"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = ["torch>=2.6", "numpy"]
 
 [project.optional-dependencies]
