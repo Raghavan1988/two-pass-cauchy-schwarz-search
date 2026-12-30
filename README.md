@@ -28,6 +28,8 @@ Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
 | Speculative decoding inside vLLM 0.35.0, draft and verification heads | Real requests, held-out prompts | 2 to 5 of about 156,000 verification tokens differ from vLLM's own head; all equal the pinned native scorer | Time per output token **−4.8%** (laptop) and **−5.7%** (Modal L40S) |
 | Embedding search, top-1 | Synthetic | Exact in every setting | 4.1–4.5× faster when neighbours stand out. **0.73× (slower)** on structureless data at batch 16 |
 | Embedding search, top-1, 1,048,576 passages | Real embeddings, Modal L40S | Exact on every searched query | 3.7–3.8× faster than a BF16 matmul. With the first pass in fitted axes: 6.8–8.7×, reading 0.38× the bytes. **0.88× (slower)** at batch 16 when it reads too little |
+| The same corpus against FAISS's exact GPU search | Real embeddings, laptop GPU and Modal L40S | Exact against the pinned BF16 scorer on every query. **That scorer's passage scores below the true best on 28 of 1,024 queries** (by at most 0.36%); FAISS's on none | Faster than FAISS with FP16 storage by 3.5–5.4× (laptop) and 3.9–4.3× (L40S); with the first pass in turned axes 8.0–11.1× and 8.4–8.6×. GPU energy per query at batch 1 on the laptop: 101 and 44 mJ against 356 |
+| GPU energy per output token inside vLLM | Real requests | As in the vLLM rows above | **−5.5%** on GSM8K (laptop); with a draft model −4.7% (laptop) and −5.2% (Modal L40S). The watts do not change, the time does |
 | Sparse-attention indexer | Synthetic | Exact in all 340 combinations tried | No kernel yet, so no latency. Modelled bytes read with an INT4 first pass: 0.31–0.52× with BF16 keys, 0.58–0.83× with FP8 keys and 4 heads, **above 1× (a loss)** with 64 signed heads |
 
 In short: the selected ids equalled the pinned native scan everywhere it was tested. It is clearly faster where the
@@ -47,6 +49,12 @@ lower id). That is the whole claim.
   therefore pins the native arithmetic and counts disagreements with other scorers instead of assuming none. This
   was observed: 4 of 292,727 tokens differed from vLLM's matmul head, and in all 4 the two-pass head returned the
   pinned scorer's token.
+
+- **In retrieval the pinned scorer is a BF16 scorer, and there it is a real limit.** An output head's logits are BF16
+  in the model itself. Embeddings are normally searched in FP32. A BF16 score has 8 significant bits, so close
+  passages tie and the lower id wins: on 1,048,576 real passages the pinned scorer's passage scored below the true
+  best on 28 of 1,024 queries, by 0.17% on average and 0.36% at most (`faiss-20261229-162405-4a6156`). The kernels
+  reproduce that scorer on every query. They do not reproduce an FP32 scan such as FAISS's.
 
 [docs/METHOD.md](docs/METHOD.md) has the bound, the two selection rules with their proofs, and the rounding terms.
 
@@ -338,9 +346,106 @@ unread groups could add is bounded per passage ([docs/METHOD.md](docs/METHOD.md)
 - An earlier study in PyTorch with unequal bit widths per group (`rotation-20261229-210936-9df705`) counted work
   only: 2 bits on average left 10.5 passages against 14.6 for 4 bits everywhere, and turning without unequal bits
   gained nothing (104.1 against 105.0 at 3 bits).
-- Limits: one dataset, one embedding model, one GPU type, one run, top-1. The baseline is a PyTorch matmul, not a
-  search library. The fit needs queries like the ones that will be searched. Rotations and unequal bit budgets are
-  prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)); nothing here is claimed as new.
+- Limits: one dataset, one embedding model, one run per GPU type, top-1. Rotations, unequal bit budgets and exact
+  searches built on them are prior art ([docs/PRIOR_ART.md](docs/PRIOR_ART.md)); nothing here is claimed as new.
+
+### The same corpus on the laptop GPU: energy, the fit, and FAISS
+
+The Modal result holds on a second GPU (`turned-20261229-160612-8c934b`, RTX 4090 Laptop, on mains, gate passed in all
+17 settings). Energy is the GPU's sampled power times the time per call; the GPU sat at its 115 W cap throughout.
+
+| First pass | Bytes read | Batch 1 | Batch 16 | GPU energy per call, batch 1 | Blocks re-scored |
+|---|---|---|---|---|---|
+| BF16 matmul + argmax | | 2,950.2 µs | 3,267.8 µs | 339.0 mJ | |
+| Two-pass, 4 bits, stored axes | 1.00× | 862.2 µs | 987.5 µs | 99.1 mJ | 13.8 |
+| Turned axes fitted to queries, 3 of 6 groups | 0.54× | 499.2 µs | 579.4 µs | 57.4 mJ | 24.7 |
+| Turned axes fitted to queries, 2 of 6 groups | 0.38× | 373.8 µs | 483.8 µs | 43.0 mJ | 95.7 |
+| Turned axes fitted to the corpus, 2 of 6 groups | 0.38× | 373.8 µs | 469.6 µs | 43.0 mJ | 70.6 |
+| Turned axes fitted to queries, 1 of 6 groups | 0.23× | 307.5 µs | **3,530.5 µs** | 35.3 mJ | 6,008.0 |
+
+- With 2 groups: 2.3× faster than the 4-bit kernel at batch 1 and 2.0× at batch 16, as on the L40S.
+- **Fitting the axes to queries is not what makes it work.** Axes fitted to 65,536 passages left fewer blocks than
+  axes fitted to 2,428 questions in every setting (70.6 against 95.7 with 2 groups, 20.9 against 24.7 with 3) and were
+  as fast or faster. The two samples differ in size, so this does not show that queries are the worse source.
+- **On a small corpus the turned kernel is slower than the plain 4-bit kernel** (`turned-20261229-160004-41563e`,
+  75,200 passages × 384, real embeddings): 42.6 µs at best against 33.6 µs at batch 1, and 53.2 against 41.3 at batch 16.
+  Turning the query costs more than the bytes saved.
+
+**Against FAISS** (`faiss-20261229-162405-4a6156`; FAISS 1.16.1 `GpuIndexFlatIP`, in its own process). FAISS cannot be
+replayed in a CUDA graph, so every row is a blocking call with host memory in and out (`tpc/bench/faiss_cmp.py`):
+
+| 1,048,576 passages × 768 | Batch 1 | Batch 16 | GPU energy per call, batch 1 | Passage below the true best |
+|---|---|---|---|---|
+| FAISS, FP32 storage | 5,924.6 µs | 7,156.4 µs | 680.8 mJ | 0 of 1,024 queries |
+| FAISS, FP16 storage | 3,096.7 µs | 5,334.4 µs | 355.9 mJ | 0 |
+| PyTorch BF16 matmul + argmax | 2,968.1 µs | 3,342.9 µs | 340.9 mJ | 28 |
+| Two-pass, 4 bits | 876.3 µs | 992.0 µs | 100.7 mJ | 28 |
+| Turned axes (corpus fit), 2 of 6 groups | 385.8 µs | 482.5 µs | 44.3 mJ | 28 |
+
+- Against the faster FAISS setting: 3.5× and 5.4× for the 4-bit kernel, 8.0× and 11.1× with turned axes.
+- **It is not FAISS's answer.** On 28 queries the BF16 scorer, and so every kernel here, returned a passage whose true
+  score (FP64, stored embeddings) is below the best one, by 0.17% on average. FAISS returned a best passage on all
+  1,024. A second pass that compares in FP32 would close this; it is not built.
+- On 75,200 passages (`faiss-20261229-162705-860d7f`): 46.4 µs against 147.8 µs for FAISS with FP16 storage at batch 1,
+  but FAISS is also slower there than the PyTorch matmul (70.2 µs), so that mostly measures FAISS's cost per call.
+  The BF16 scorer was below the true best on 95 of 2,048 queries.
+
+**The same comparison on a Modal L40S** (`faiss-20261230-011721-bcda40`, gate passed). This GPU is not at a power cap, so
+the watts differ between implementations:
+
+| 1,048,576 passages × 768 | Batch 1 | Batch 16 | GPU watts, batch 1 | GPU energy per call, batch 1 |
+|---|---|---|---|---|
+| FAISS, FP32 storage | 4,587.8 µs | 5,337.3 µs | 239.1 | 1,096.7 mJ |
+| FAISS, FP16 storage | 2,487.8 µs | 2,946.1 µs | 292.4 | 727.4 mJ |
+| PyTorch BF16 matmul + argmax | 2,345.9 µs | 2,515.8 µs | 304.0 | 713.2 mJ |
+| Two-pass, 4 bits | 644.0 µs | 685.4 µs | 301.0 | 193.8 mJ |
+| Turned axes (corpus fit), 2 of 6 groups | 290.7 µs | 351.7 µs | 275.3 | 80.0 mJ |
+
+- Against the faster FAISS setting: 3.9× and 4.3× for the 4-bit kernel, 8.6× and 8.4× with turned axes. The same 28
+  queries of 1,024 have a passage below the true best; FAISS has none.
+- At 262,144 passages (`faiss-20261230-011442-6fa450`): 182.5 µs two-pass and 81.8 µs turned against 655.8 µs for FAISS
+  with FP16 storage at batch 1 (3.6× and 8.0×); 13 of 1,024 queries below the true best.
+- The two fits again (`turned-20261230-012012-29a0a9`, CUDA-graph times): corpus fit 266.7 / 325.4 µs at batch 1 / 16,
+  query fit 267.5 / 337.7 µs.
+- Limits of the comparison: two GPU types, one run each, top-1, no cuVS, no approximate index. FAISS ran with its
+  default resources.
+
+## Energy
+
+GPU energy is the mean of NVML's power reading, sampled at 10 Hz, times the length of the timed window. It is the
+GPU alone: no CPU, memory, fans or power supply. `python -m tpc.bench.energy report` recomputes the table below from
+the recorded runs.
+
+| Setting | Series | Head | GPU watts | J per output token | | J per correct answer | |
+|---|---|---|---|---|---|---|---|
+| Qwen3-4B, GSM8K, 1,119 questions, laptop | `e2e-20261229-103726-06a727` | vLLM's | 114.8 | 0.2522 | | 71.86 | |
+| | | Two-pass | 114.8 | 0.2384 | −5.5% | 67.99 | −5.4% |
+| | | Marlin INT4 | 114.8 | 0.2377 | −5.8% | 68.87 | −4.2% |
+| | | Marlin INT4, calibrated | 114.8 | 0.2378 | −5.7% | 68.40 | −4.8% |
+| With a draft model, 512 questions, laptop | `e2e-20261229-135320-5a282e` | vLLM's | 114.4 | 0.1473 | | 40.95 | |
+| | | Two-pass, verification only | 114.5 | 0.1447 | −1.7% | 40.23 | −1.7% |
+| | | Two-pass, draft and verification | 114.4 | 0.1403 | −4.7% | 39.23 | −4.2% |
+| With a draft model, 512 questions, Modal L40S | `e2e-20261229-221927-13e4c5` | vLLM's | 264.3 | 0.2310 | | 64.27 | |
+| | | Two-pass, verification only | 266.0 | 0.2272 | −1.6% | 63.35 | −1.4% |
+| | | Two-pass, draft and verification | 265.7 | 0.2190 | −5.2% | 60.78 | −5.4% |
+
+- **The energy saved is the time saved.** The GPU draws the same power with either head (the laptop sits at its
+  115 W cap; the L40S drew 0.5% more with the two-pass head), so joules per token fall as time per token does.
+- The approximate INT4 heads save as much per token and a little less per correct answer, because they answered
+  slightly fewer questions correctly.
+- Per query in retrieval, the tables above: 339 mJ for a BF16 scan of 1,048,576 passages, 99 mJ two-pass, 43 mJ with
+  turned axes.
+- **Where the GPU is not at a power cap, the kernels also draw different power.** On the L40S at 1,048,576 passages
+  (`turned-20261230-012012-29a0a9`, batch 1): 311.7 W for the BF16 scan, 313.5 W two-pass, 294.7 W with turned axes,
+  so 724, 194 and 79 mJ per call.
+- **How far to trust the reading** (`powercheck-20261229-161606-dd994d`, laptop, synthetic load): under load the
+  sampled power agreed with the GPU's own energy counter within 0.68% over five 20-second windows, when the counter
+  was read once at each end. Read 10 times a second the counter reported 1.41× the sampled power, and at 100 times a
+  second 3.50×: on this driver every read adds to it. So the counter is not polled, and nothing here is calibrated
+  against a wall meter. On the L40S (`powercheck-20261230-010940-966e05`) the two agreed within 0.43%, and reading the
+  counter often did not change it.
+- Not measured: energy at a fixed request rate (a served GPU that is not saturated idles more instead of finishing
+  sooner), and anything outside the GPU.
 
 ## Run it
 
@@ -370,6 +475,10 @@ python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt          # add --c
 python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt
 python -m tpc.bench.indexer run
 python -m tpc.bench.retrieval run
+python -m tpc.bench.turned run --cache <states.pt> --fit both      # the turned kernel, axes fitted to queries and to the corpus
+python -m tpc.bench.faiss_cmp run --cache <states.pt>              # against FAISS's exact GPU search (needs .venv-faiss, see the file)
+python -m tpc.bench.power_check run                                # sampled power against the GPU's energy counter
+python -m tpc.bench.energy report                                  # joules per token and per correct answer from recorded runs
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify           # the gate reads the head weights from cache/states_qwen3-4b.pt
 ```
 
@@ -452,7 +561,9 @@ hour and is billed for as long as it exists.
 - **The head kernel is top-1, BF16, greedy.** The PyTorch reference handles top-k and FP32; no kernel does yet.
 - **The indexer evidence is synthetic.** It says nothing about a real model.
 - **The retrieval evidence on real data is one corpus** (1,048,576 passages, one embedding model), top-1 in the
-  kernel, against a PyTorch matmul.
+  kernel. Against FAISS it was timed once on each of two GPUs, and the kernels return a BF16 scorer's passage, which
+  was not the true nearest one on 2.7% of the queries.
+- **Energy is the GPU's own power reading**, not a wall meter, and on the laptop the GPU is always at its power cap.
 - **The indexer has no kernel and no serving integration.** Its native scorer is an FP64 reference, not the
   arithmetic of a serving backend.
 - **The vLLM plugin is tied to vLLM 0.35.0** and refuses any other version.

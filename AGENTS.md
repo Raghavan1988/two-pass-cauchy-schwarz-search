@@ -33,7 +33,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | Output head | `tpc/linear.py` | `tpc/head/kernel.py` (Triton, top-1, BF16) | vLLM 0.35.0 plugin, greedy only | Real hidden states, local GPU |
 | Sparse-attention indexer | `tpc/indexer/` | None | None | Synthetic tensors only |
 | Speculative verification | `tpc/spec.py` | The head kernel at batch n + 1 | vLLM 0.35.0 plugin: greedy verification, and the draft model's head | Real requests, local GPU and Modal L40S |
-| Retrieval | `tpc/retrieval.py`, `tpc/rotated.py` | The head kernel, and `tpc/head/turned.py` with the first pass in fitted axes (top-1, up to 1,048,576 rows) | None | Real embeddings (one corpus), Modal L40S |
+| Retrieval | `tpc/retrieval.py`, `tpc/rotated.py` | The head kernel, and `tpc/head/turned.py` with the first pass in fitted axes (top-1, up to 1,048,576 rows) | None | Real embeddings (one corpus), Modal L40S and local GPU; against FAISS on both |
 
 ## Machine facts (probed 2026-12-28)
 
@@ -44,8 +44,9 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | Power | The GPU runs at its 115 W cap under load | Unpinned, each implementation settles at its own clock. Record the clock; use `--clock` for an equal-clock comparison |
 | Mains power | The power cord has a loose contact, so the laptop can drop to battery without notice | Check `/sys/class/power_supply/AC0/online` (1 = mains) before every timed run and read `ac_online_min` in its record afterwards |
 | Sleep | A suspend with a job on the GPU crashes the NVIDIA driver, and the lid switch has reported "closed" for a few seconds on its own (2026-12-29) | Every benchmark that takes the GPU lock holds a lid and sleep inhibitor for as long as it runs (`awake` in `tpc/bench/common.py`). Wrap any other long GPU job in `systemd-inhibit --what=handle-lid-switch:sleep` |
+| Energy | NVML's energy counter grows with every read on this driver: read 10 times a second it reported 1.41× the sampled power (`powercheck-20261229-161606-dd994d`) | Energy is sampled power times time (`Monitor`). Never poll the counter; `tpc.bench.power_check` reads it twice per window |
 | sudo | Passwordless for `/usr/bin/nvidia-smi` only | `--clock` works. Nothing else may use sudo |
-| Python | 3.12 in `.venv/`, managed with `uv` | Never install into the system or a conda base environment |
+| Python | 3.12 in `.venv/`, managed with `uv`. FAISS's GPU build (CUDA 12) lives in `.venv-faiss/`, apart from the pinned environment | Never install into the system or a conda base environment, and never install FAISS into `.venv/` |
 | Pins | torch 2.14.0, triton 3.8.0, vLLM 0.35.0, transformers 5.25.1 (`requirements.lock`) | The vLLM plugin refuses any other vLLM version |
 | Cloud | Modal CLI configured. No RunPod tooling installed | `cloud/modal_app.py` passed its smoke test on an L4 (2026-12-28, and again 2026-12-29 with the image built from `requirements.lock`); `cloud/runpod_bootstrap.sh` is written and untested |
 
@@ -83,11 +84,15 @@ tpc/bench/retrieval.py     retrieval: pruning study and kernel time
 tpc/bench/rotation.py      work study of turned axes with unequal bits (PyTorch, no time)
 tpc/bench/turned.py        gate, work and time of the turned kernel
 tpc/bench/embed_beir.py    embeds a public retrieval set (the input of the three studies above)
+tpc/bench/faiss_cmp.py     retrieval against FAISS's exact GPU search: whose answer, time and energy as blocking calls
+tpc/bench/faiss_child.py   the FAISS side of that comparison; runs in .venv-faiss and imports nothing from tpc
+tpc/bench/power_check.py   sampled GPU power against the GPU's energy counter
+tpc/bench/energy.py        joules per token and per correct answer, from recorded runs (no GPU)
 tpc/bench/suite.py         one entry point for all of it, on any machine
 tpc/e2e/                   start and stop vLLM, streaming client (TTFT, TPOT), runs with four heads (stock, two-pass,
                            Marlin INT4, plain BF16), answer scoring, replay of tokens that differed from vLLM's head
 cloud/modal_app.py         the suite on a Modal GPU
-cloud/modal_jobs.py        single paid jobs on Modal: retrieval, the turned kernel, speculative decoding. Each needs the user's go-ahead
+cloud/modal_jobs.py        single paid jobs on Modal: retrieval, the turned kernel, speculative decoding, FAISS. Each needs the user's go-ahead
 cloud/runpod_bootstrap.sh  the suite on a rented pod (untested)
 traces/gsm8k_200.jsonl     the fixed request trace. Never regenerate it
 traces/gsm8k_heldout.jsonl the other 1,119 GSM8K test questions, not used during development
@@ -119,7 +124,11 @@ python -m tpc.e2e.run replay --run <verify run id> [--cache cache/states_qwen3-4
 python -m tpc.bench.head_bits run --cache cache/states_qwen3-4b.pt   # can the first pass use fewer than 4 bits? (work, not time)
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --arms stock,two-pass-target,two-pass --verify-arms two-pass \
     --serve-args '--speculative-config {"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}'   # speculative decoding
-python -m tpc.bench.turned run --cache <states.pt of tpc.bench.embed_beir>    # the turned kernel: gate, work, time
+python -m tpc.bench.turned run --cache <states.pt of tpc.bench.embed_beir>    # the turned kernel: gate, work, time, energy (--fit both: queries and corpus)
+uv venv --python 3.12 .venv-faiss && uv pip install --python .venv-faiss/bin/python faiss-gpu==1.16.1 numpy==2.3.5
+python -m tpc.bench.faiss_cmp run --cache <states.pt>                         # against FAISS's exact GPU search
+python -m tpc.bench.power_check run                                           # is the power reading consistent with the energy counter?
+python -m tpc.bench.energy report                                             # joules per token from recorded runs (CPU)
 
 python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B   # all of the above, short
 modal run cloud/modal_app.py                                     # the smoke tier on a Modal L4

@@ -581,3 +581,93 @@ embeddings" for every input; it now prints the record's source.
 
 Mains check with the user at 15:36: with the cord pulled `AC0/online` read 0 and the battery "Discharging"; replugged, 1 and
 "Not charging" at 99%. A full battery shows no charging symbol on the desktop. No run was going.
+
+## 2026-12-29 — literature search, energy, retrieval on the laptop GPU, FAISS
+
+Asked for: a literature search and a FAISS comparison before deciding between a technical report and a paper; then
+"measure how much power this saves"; then the retrieval runs on the laptop GPU with power. All local runs on mains
+(`ac_online_min` 1 in every timed record, 0 samples on battery). One Modal run at the end, with the user's go-ahead. Tests:
+475 passed, 3 skipped.
+
+**Literature search** (two search agents, about 75 searches and page reads; the vLLM pull requests, knlp, LightHead's
+README, the abstracts of Cert4 and CertEx and the method of Venice were then read a second time). Written into
+`docs/PRIOR_ART.md`. The outcome: nothing here can be claimed as new.
+- Output head and speculative decoding: an exact screened head (vLLM #60566, draft), a quantized draft head (#59973,
+  merged), a head-only INT4 with GSM8K numbers (#62708, merged), the BF16 near-tie flips (#60566: 12 in 1.36 million
+  rows) and the negative result for a basis fitted to hidden states (knlp) are all public.
+- Turned kernel: exact GPU searches over a projection with a residual bound exist (Cert4, CertEx); the rotation into
+  the eigenvectors of the query second moment with unequal bits and dropped directions is Venice (2026-12-27,
+  approximate, fitted to the corpus). Not found: the three together for embedding retrieval.
+- The second reading corrected two things the first one said: LightHead's README calls its correctness empirical and
+  does not say the draft head is screened; the abstracts of Cert4 and CertEx do not state the PCA details.
+- `docs/PRIOR_ART.md` said the draft-token seed was covered by earlier work. The search could not confirm it; removed.
+- SGLang (asked for separately; one search agent, not re-read): no exact screened head is shipped; one is proposed
+  (sglang #55914, INT8, greedy, batch 1, unreviewed), a certified INT8 patch set exists outside the repository, and
+  low-bit draft heads are merged. Not seen there: an INT4 screen, batch above 1, exact screening inside verification.
+
+**Power meter** (`powercheck-20261229-161606-dd994d`, synthetic load). Under load the sampled power agreed with the
+GPU's energy counter within 0.68% in five 20 s windows when the counter was read at the two ends. Read at 10 Hz the
+counter reported 1.41× the sampled power, at 100 Hz 3.50×; at idle 55× and 101×. Every read adds to it on this driver.
+Failed attempt, kept for the record: I first put the counter into `Monitor`, read at 10 Hz with the other samples.
+A scratch test showed 165 W on a GPU capped at 115 W, so that edit was reverted before any timed run used it. Energy
+stays sampled power times time. None of the 533 earlier local records has a power sample above 125 W.
+
+**Energy from the recorded serving runs** (`python -m tpc.bench.energy report`; arithmetic on `results/e2e.jsonl`):
+GSM8K 1,119 on the laptop (`e2e-20261229-103726-06a727`) 0.2522 J per token with vLLM's head, 0.2384 two-pass
+(−5.5%), 0.2377 and 0.2378 for the plain and the calibrated INT4 head; per correct answer 71.86, 67.99 (−5.4%), 68.87
+(−4.2%), 68.40 (−4.8%). With a draft model: 0.1473 → 0.1403 (−4.7%, `e2e-20261229-135320-5a282e`) and on the L40S
+0.2310 → 0.2190 (−5.2%, `e2e-20261229-221927-13e4c5`). The watts do not move (114.8 on the laptop, 264.3 against 265.7
+on the L40S), so the energy saved is the time saved.
+
+**Turned kernel on the laptop GPU, real embeddings**, with axes fitted to queries and, new, to 65,536 passages
+(`--fit both`):
+- 1,048,576 × 768 (`turned-20261229-160612-8c934b`, gate PASS in 17 settings): BF16 matmul 2,950.2 / 3,267.8 µs at
+  batch 1 / 16, two-pass 862.2 / 987.5, turned 2 of 6 groups 373.8 / 483.8 (query fit) and 373.8 / 469.6 (corpus
+  fit), 1 group 307.5 / 3,530.5. Energy per call at batch 1: 339.0, 99.1 and 43.0 mJ. The L40S result holds here.
+- The corpus fit re-scored fewer blocks than the query fit in every setting (70.6 against 95.7 with 2 groups). The
+  fit sizes differ (65,536 passages, 2,428 questions). Fitting to queries is not what makes the kernel work.
+- 75,200 × 384 (`turned-20261229-160004-41563e`, gate PASS): a loss. Best turned setting 42.6 / 53.2 µs against 33.6 /
+  41.3 for the 4-bit kernel.
+
+**FAISS** (1.16.1, `GpuIndexFlatIP`, in `.venv-faiss` because its GPU build needs CUDA 12; blocking calls, host
+memory in and out, for every implementation; `tpc/bench/faiss_cmp.py`):
+- 1,048,576 passages (`faiss-20261229-162405-4a6156`, gate PASS): FAISS 5,924.6 / 7,156.4 µs with FP32 storage and
+  3,096.7 / 5,334.4 with FP16; BF16 matmul 2,968.1 / 3,342.9; two-pass 876.3 / 992.0; turned 2 groups 385.8 / 482.5.
+  That is 3.5× and 5.4× over the faster FAISS for two-pass, 8.0× and 11.1× for the turned kernel.
+- **The answer is not FAISS's.** The pinned scorer rounds scores to BF16 and gives ties to the lower id. Its passage
+  scored below the true best (FP64 on the stored embeddings) on 28 of 1,024 queries, by 0.17% on average and 0.36% at
+  most; FAISS's on none. On 75,200 passages: 95 of 2,048 (`faiss-20261229-162705-860d7f`).
+- The first record (`faiss-20261229-162108-5b3662`) counted differing ids only and showed FAISS "wrong" on 17
+  queries. Those are exact ties between duplicate passages; the check now compares true scores, and FAISS FP32 is
+  below the best on 0. That record stays in the file without the new fields.
+- At 75,200 passages FAISS (147.8 µs) is slower than the PyTorch matmul (70.2 µs): there the comparison measures
+  FAISS's cost per call more than its scan.
+
+What it means: against the strongest exact baseline tried, the kernels are several times faster and use a third to
+an eighth of the GPU energy per query, but they reproduce a BF16 scan, and a BF16 scan is the true nearest passage on
+97.3% of queries. A retrieval claim of "the same answer as FAISS" needs a scorer that compares in FP32
+(`docs/ROADMAP.md`, section 4).
+
+Calls made without asking: FAISS in its own environment instead of the pinned one; the corpus-fitted axes for the
+FAISS runs (the better setting, and it needs no queries); 2% as the agreement limit of the meter check.
+
+**The same on a Modal L40S** (`cloud/modal_jobs.py::faiss`, job `modal-faiss-l40s-20261229-170931`, started detached after
+the user's go-ahead at a stated cost of about $1, at most $2; four steps, 1,140 s in all, every exit code 0; files in
+`results/cloud/modal-faiss-l40s-20261229-170931/`; the app is stopped). FAISS has its own environment in the image; the
+locked one checked out at 209 of 209 packages.
+- Meter (`powercheck-20261230-010940-966e05`): sampled power within 0.43% of the counter read twice, and reading the
+  counter at 10 or 100 Hz did not change it (1.00×). The inflation is a property of the laptop's driver, not of NVML.
+- FAISS at 1,048,576 (`faiss-20261230-011721-bcda40`, gate PASS): FAISS 4,587.8 / 5,337.3 µs with FP32 storage and
+  2,487.8 / 2,946.1 with FP16; BF16 matmul 2,345.9 / 2,515.8; two-pass 644.0 / 685.4 (3.9× and 4.3× over the faster
+  FAISS); turned 2 groups 290.7 / 351.7 (8.6× and 8.4×). Energy per call at batch 1: 727.4 mJ for FAISS with FP16
+  storage, 193.8 two-pass, 80.0 turned. The pinned scorer is below the true best on the same 28 of 1,024 queries.
+- FAISS at 262,144 (`faiss-20261230-011442-6fa450`, gate PASS): 655.8 µs FAISS FP16, 182.5 two-pass, 81.8 turned at
+  batch 1; 13 of 1,024 queries below the true best.
+- The two fits (`turned-20261230-012012-29a0a9`, gate PASS in 17 settings): corpus fit 266.7 / 325.4 µs with 2 groups,
+  query fit 267.5 / 337.7. The L40S is not at a power cap and the kernels draw different power there: 311.7 W for the
+  BF16 scan, 313.5 two-pass, 294.7 turned at batch 1.
+
+What the Modal run adds: the FAISS comparison and the fit comparison hold on a second GPU type, and the power reading
+is consistent there too. Cost by my arithmetic from the step times, not from a bill: about $1.
+
+Nothing from this entry is committed.

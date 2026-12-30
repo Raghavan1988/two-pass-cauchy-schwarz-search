@@ -105,6 +105,17 @@ different claims apart.
 Two scorers of the same formula that add in a different order can round a near-tie differently. So the native
 scorer has to be pinned, down to its arithmetic.
 
+**What the last row of the table costs in retrieval.** For BF16 inputs the pinned scorer rounds the score to BF16, as
+a language-model head does. A BF16 value has 8 significant bits, so two passages whose scores differ by less than
+one BF16 step (0.4% to 0.8% of the score) can round to the same value, and then the lower id wins. That is the model's own arithmetic for an output
+head. For embeddings it is a choice of this repository, and a search in FP32 chooses differently: on 1,048,576 real
+passages the pinned scorer's passage had a true score (FP64 on the stored embeddings) below the best one on 28 of
+1,024 queries, by 0.17% on average and 0.36% at most, and on 95 of 2,048 queries on a corpus of 75,200
+(`faiss-20261229-162405-4a6156`, `faiss-20261229-162705-860d7f`). The certificate is not at fault: every kernel
+returned the pinned scorer's id on every query. The reference is coarser than the one a reader of a retrieval result
+expects. A scorer that compares the FP32 tree sums without the final rounding would be the finer reference; it is a
+different native scorer and needs its own bound terms and tests before any kernel uses it.
+
 | Path | Native scorer |
 |---|---|
 | `tpc/linear.py`, `tpc/indexer/` | Products are exact in a wider type (FP32 for BF16 and FP16 inputs, FP64 for FP32 inputs), summed in a fixed pairwise tree, rounded once. A score has the same bits in a full scan, in a re-score of five candidates, on CPU and on GPU (`tpc/arith.py`, tested in `tests/test_gpu.py`). |
@@ -314,3 +325,4 @@ aimed along the copy's own error and into the unread groups. Removing the column
 group, or of the residual is caught. On a GPU: the kernel returns the id of the full rescore for all of those
 matrices at batch sizes 1 to 17, exact duplicates go to the lower id, and a kernel whose error columns are zeroed
 returns wrong ids.
+

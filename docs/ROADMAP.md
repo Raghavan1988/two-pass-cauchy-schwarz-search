@@ -58,7 +58,18 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 - [x] A kernel with the first pass in fitted axes (`tpc/head/turned.py`): 2.3× over the 4-bit kernel at batch 1 with
       0.38× the bytes, slower than a BF16 matmul at batch 16 when only one group is stored
       (`turned-20261229-220921-66300d`). It stores 4 bits or nothing per group; unequal widths have no kernel.
-- [ ] A second corpus and embedding model, top-k in the kernel, and a comparison with a search library.
+- [x] A comparison with a search library: against FAISS's exact GPU search on the laptop GPU the 4-bit kernel is
+      3.5× to 5.4× faster and the turned kernel 8.0× to 11.1×, at 1,048,576 passages (`faiss-20261229-162405-4a6156`);
+      on a Modal L40S 3.9× to 4.3× and 8.4× to 8.6× (`faiss-20261230-011721-bcda40`).
+      The same run shows what the BF16 scorer costs: its passage is below the true best on 28 of 1,024 queries.
+- [x] Axes fitted to the corpus instead of to queries: as fast or faster, fewer blocks re-scored
+      (`turned-20261229-160612-8c934b`). On 75,200 passages the turned kernel is slower than the 4-bit kernel
+      (`turned-20261229-160004-41563e`).
+- [ ] **A native scorer for retrieval that compares in FP32**, so that the kernel returns the passage an FP32 scan
+      returns. It changes the pinned scorer and the meaning of the bound: derivation in `docs/METHOD.md`, enclosure
+      tests and the adversarial suite first. Until then the retrieval result is "a BF16 scan's answer, faster".
+- [ ] A second corpus and embedding model, top-k in the kernel, cuVS, and queries that drift from the sample the
+      axes were fitted on.
 - [ ] **Done in part (see above): a fitted rotation with unequal bits for the first pass**, on that real embedding set. On the output
       head it cut modelled bytes by about 18% (`headcascade-20261228-234829-103849`), too little there because the
       head is a small part of a decode step. In retrieval the scan is most of the work. Order: energy spectrum of
@@ -79,7 +90,11 @@ Ordered by what would change a decision soonest. Tick a box only when its result
       four stages everywhere.
 - [ ] Tighter bounds than plain Cauchy–Schwarz per group: smaller bound groups, rotations before quantization,
       residual codes for a third pass. Each must come with a proof note in `docs/METHOD.md` and adversarial tests.
-- [ ] Energy per token next to latency, on a machine where the GPU's power reading can be trusted.
+- [x] Energy per token next to latency: −5.5% per token on GSM8K, −4.7% and −5.2% with a draft model
+      (`tpc.bench.energy`). The sampled power agrees with the GPU's energy counter within 0.68% under load
+      (`powercheck-20261229-161606-dd994d`); the counter itself must not be polled.
+- [ ] Energy at a fixed request rate instead of at saturation, and a reading that is not the GPU's own (a wall meter,
+      or a data-centre GPU with a board-level sensor).
 - [ ] First use of `cloud/runpod_bootstrap.sh` on a rented RTX 4090, to compare a desktop card with the laptop one.
 
 ## Stopping rules
