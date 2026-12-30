@@ -1,0 +1,12 @@
+{
+ "src": "sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens",
+ "data": "BeIR/nq",
+ "model": "sentence-transformers/all-mpnet-base-v2",
+ "passages_on_hub": 2681468,
+ "n": 1048576,
+ "d": 768,
+ "labelled_passages": 4201,
+ "test": 1024,
+ "fit": 2428,
+ "nearest_is_labelled": 471
+}

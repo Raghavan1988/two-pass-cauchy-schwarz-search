@@ -1,0 +1,30 @@
+faiss-20261230-011442-6fa450: 262144 rows x 768, stored as bfloat16; 1024 queries searched. sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens
+whose answer, 1024 queries. The pinned scorer (BF16 copy, score rounded to BF16, lower id on a tie) returns a passage whose true score is
+  below the best one on 13 queries, by 0.227% on average and 0.523% at most (its id differs from the true nearest of the stored embeddings on 13, of the BF16 copies on 13)
+  the BF16 copy of the data alone: the true nearest of the copies scores below the best stored one on 0 queries
+  FAISS 1.16.1 faiss-fp32: below the best on 0 queries (id differs from the true nearest on 0, from the pinned scorer on 13)
+  FAISS 1.16.1 faiss-fp16: below the best on 0 queries (id differs from the true nearest on 0, from the pinned scorer on 13)
+  BF16 matmul + argmax: differs from the pinned scorer on 0 query results over the batch sizes [1, 16] (a number, not a gate)
+  gate two-pass: PASS (0 wrong ids through the blocking path, batch sizes [1, 16])
+  gate turned-2e-corpus: PASS (0 wrong ids through the blocking path, batch sizes [1, 16])
+  gate turned-3e-corpus: PASS (0 wrong ids through the blocking path, batch sizes [1, 16])
+
+faiss-20261230-011442-6fa450  NVIDIA L40S  262144 rows x 768, stored as bfloat16  FAISS 1.16.1  captured: sentence-transformers/all-mpnet-base-v2 (half precision) on 
+whose answer (1024 queries): the returned passage scores below the true best of the stored embeddings: pinned scorer 13 (by 0.227% mean, 0.523% max), FAISS FP32 0, FAISS FP16 0
+blocking calls, host memory in and out: median of the rounds in microseconds per call, GPU watts sampled in the timed window, their product in millijoules per call (the GPU alone)
+batch 1: implementation       us  vs the faster FAISS   watts  mJ per call
+          faiss-fp32       1170.7                0.56x   231.8       271.32
+          faiss-fp16        655.8                1.00x   271.9       178.34
+          bf16              615.8                1.07x   288.0       177.36
+          two-pass          182.5                3.59x   283.9        51.83
+          turned-2e-corpus     81.8                8.02x   207.2        16.95
+          turned-3e-corpus     90.2                7.27x   215.0        19.38
+batch 16: implementation       us  vs the faster FAISS   watts  mJ per call
+          faiss-fp32       1361.7                0.57x   301.7       410.79
+          faiss-fp16        780.3                1.00x   347.5       271.15
+          bf16              655.7                1.19x   281.8       184.79
+          two-pass          197.6                3.95x   304.9        60.23
+          turned-2e-corpus    119.2                6.55x   230.1        27.43
+          turned-3e-corpus    116.9                6.67x   231.7        27.10
+gate: PASS (the two-pass and turned kernels against the pinned scorer, through the blocking path)
+GATE PASS
