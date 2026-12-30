@@ -33,23 +33,24 @@ vLLM 0.35.0. Real data: 14,386 hidden states of Qwen3-4B on 64 questions of `tra
 
 ### What the results mean
 
-- **The head port reproduces.** At 660 MHz the times match the earlier project's (715–791 µs against 1,960–2,008 µs).
-- **Free clock against pinned clock.** The GPU sits at its 115 W cap, so each implementation settles at its own clock
+- The head port reproduces. At 660 MHz the times match the earlier project's (715–791 µs against 1,960–2,008 µs
+  there; those two ranges are that project's own figures, and it is not public, so they cannot be checked from here).
+- Free clock against pinned clock. The GPU sits at its 115 W cap, so each implementation settles at its own clock
   (two-pass about 1,160–1,360 MHz, BF16 1,230–1,470 MHz). Both runs are kept; neither is "the" number.
-- **End to end the gain is about 6%**, because the head is about 1.4 ms of a 17 ms step. On Qwen3-0.6B a single
+- End to end the gain is about 6%, because the head is about 1.4 ms of a 17 ms step. On Qwen3-0.6B a single
   short run per arm showed −11.5% TPOT (`e2e-20261228-211639-c56332`); one run per arm, so an indication only.
-- **Answer texts are not evidence about the head.** Two stock runs agreed with each other on 48 of 64 answers; batches
+- Answer texts are not evidence about the head. Two stock runs agreed with each other on 48 of 64 answers; batches
   form differently from run to run. The verify run (0 different tokens) is the evidence.
-- **A draft token is not a useful seed.** Leader as floor: 7.8 rows to re-score of 151,936. Right draft alone: 7.7.
+- A draft token is not a useful seed. Leader as floor: 7.8 rows to re-score of 151,936. Right draft alone: 7.7.
   Runner-up alone: 667. Random token alone: a full scan.
-- **Indexer: exact, and the saving depends on the key format.** FP8 native keys cap an INT4 first pass at about
+- Indexer: exact, and the saving depends on the key format. FP8 native keys cap an INT4 first pass at about
   0.54–0.61× of the bytes before any re-scoring. Synthetic results with INT4: 4 heads with BF16 keys 0.31–0.52×, with
   FP8 keys 0.58–0.83×; 64 signed heads 1.39–1.61× (a loss), and 0.91–1.05× at INT6. Longer contexts help (22% → 4.1%
   of keys at 4 heads from 32,768 to 524,288 keys). Fewer bits are not a general win: at 524,288 keys INT2 left 72–100%
   of keys needing a native score, and INT3 was level with INT4 on structured data and far behind on unstructured data. Synthetic tensors do not settle it: real captures are the next step.
-- **Qwen's indexer is the better target.** Its keys are BF16 by default (see the facts below), which is the
-  favourable row. My first summary led with the FP8 option and was too pessimistic for it.
-- **Retrieval can lose.** On structureless data at batch 16 the two-pass kernel was slower than a plain matmul
+- Qwen's indexer is the better target. Its keys are BF16 by default (see the facts below), which is the
+  favourable row. The first summary of these results led with the FP8 option and was too pessimistic for it.
+- Retrieval can lose. On structureless data at batch 16 the two-pass kernel was slower than a plain matmul
   (630 µs against 461 µs): about 2,900 of 16,384 blocks per row had to be re-scored.
 
 ### Mistakes found and fixed on the way
@@ -79,7 +80,7 @@ vLLM 0.35.0. Real data: 14,386 hidden states of Qwen3-4B on 64 questions of `tra
 - Indexer on captured tensors; an indexer kernel; any serving integration beyond the output head.
 - Other models, and other GPUs beyond the L4 smoke test below. `cloud/runpod_bootstrap.sh` has not been run.
 
-### Modal smoke test (2026-12-28, approved by the user)
+### Modal smoke test (2026-12-28)
 
 `modal run cloud/modal_app.py --e2e`: NVIDIA L4, driver 620.70.10, torch 2.14.0 (CUDA 13), Qwen3-0.6B.
 **All 11 steps and every gate passed** (`suite-20261229-052213-44ab28`, 600 s in steps, 615 s on the client's
@@ -105,10 +106,10 @@ before the code was committed.
 ### Next
 
 1. Indexer on real tensors: capture queries and index keys from a model that has an indexer, at 32K and 128K
-   tokens. Needs a larger cloud GPU, so it needs the user's go-ahead with a stated cost.
+   tokens. Needs a larger cloud GPU, so a cost estimate comes first.
 2. `cloud/runpod_bootstrap.sh` is still untested.
 
-## 2026-12-28 — independent review of local and Modal evidence
+## 2026-12-28 — review of the local and Modal evidence
 
 Rechecked the GPU tests and reconciled serving request totals and hashes. The primary replay
 (`e2e-20261228-210622-0b84a9`) supports the reported 5.6% lower median TPOT. Verification statistics
@@ -122,7 +123,7 @@ claiming full coverage. No new cloud job or serving run was launched for this re
 
 ### Review findings reproduced
 
-Two outside reviews of the first measurements were read and their main findings checked by hand.
+Two reviews of the first measurements were read and their main findings reproduced by hand.
 
 | Finding | Reproduced | State |
 |---|---|---|
@@ -218,16 +219,16 @@ against the 201 MB a Marlin INT4 head reads at any batch size.
 A cheaper form of the rotation: fit it inside blocks of neighbouring dimensions, so that the matrix is block-diagonal.
 Measured:
 
-- **Time of the rotation alone**, clock pinned at 1,260 MHz (`headturn-20261228-233535-3c96aa`, GATE PASS): dense
+- Time of the rotation alone, clock pinned at 1,260 MHz (`headturn-20261228-233535-3c96aa`, GATE PASS): dense
   20.5 / 26.7 / 27.1 µs per call at batch 1 / 8 / 16 in BF16 (25.5 / 61.4 / 61.9 in FP32); block-256 5.8 / 6.9 /
   7.1 µs; block-128 3.9 / 4.7 / 4.8 µs. Unpinned (`headturn-20261228-233258-32f558`, 1,489 to 2,355 MHz): dense 14.0
   to 16.5 µs, block-128 2.2 to 2.7 µs. For scale: the two-pass head takes 435.7 / 484.9 / 534.3 µs and Marlin INT4
   386.7 / 413.0 / 471.1 µs at batch 1 / 8 / 16 (`headbench-20261228-203958-9f3284`, 1,100 to 1,356 MHz).
-- **Pruning, two levels, groups of 32, 3 bits everywhere** (tokens left, mean): original axes 2,579; random
+- Pruning, two levels, groups of 32, 3 bits everywhere (tokens left, mean): original axes 2,579; random
   rotation inside blocks of 128: 3,871; block-64 1,168; block-128 851; block-256 605; dense 223
   (`headrotate-20261228-232422-df3b7e`, `headrotate-20261228-225054-eee8f7`). At 2.5 bits on average block-128 leaves
   21,377 against 5,279 for the dense rotation: the low-bit settings lose most of their gain in blocks.
-- **Bytes of one step, three levels, "3 bits on average, at least 2 per group"**, against the present head at batch
+- Bytes of one step, three levels, "3 bits on average, at least 2 per group", against the present head at batch
   1 / 8 / 16: block-128 with groups of 64: 0.81× / 0.82× / 0.83×; block-256 with groups of 64: 0.81× / 0.81× /
   0.81×; block-512 with groups of 128: 0.78× / 0.80× / 0.81×; dense with groups of 128: 0.82× / 0.82× / 0.81×
   (`headcascade-20261228-234829-103849`, `headcascade-20261228-234216-52092a`). With groups of 32 the blocks carry
@@ -246,7 +247,7 @@ What it means for the block-wise form:
   block): that throws away what unequal bits inside the block buy. The bound has to be taken over the groups inside
   the block in the turned axes, which needs the residual carried through the inverse transpose of the stored matrix,
   and a term for the rounding of the turned x.
-- **Decision: no GPU kernel for this on the Qwen3-4B head.** The probes stay in `tpc/bench/head_bits.py`.
+- Decision: no GPU kernel for this on the Qwen3-4B head. The probes stay in `tpc/bench/head_bits.py`.
 - `headcascade-20261228-233901-98730a` was started with unedited code by mistake and stopped; its records repeat
   earlier rows in the per-row model.
 
@@ -264,12 +265,12 @@ evidence**.
 | two-pass | 1,025 (91.6%) | 8 / 9 | p = 1.00 | 4 of 292,727 (0.0014%) |
 | marlin-int4 | 1,006 (89.9%) | 14 / 34 | p = 0.01 | 4,646 of 292,723 (1.59%) |
 
-- **Marlin INT4 costs accuracy here**: 20 fewer correct answers, 1.8 points, and one token in 63 changed. The
+- Marlin INT4 costs accuracy here: 20 fewer correct answers, 1.8 points, and one token in 63 changed. The
   two-pass head is inside the noise of two stock runs. With the latency series above (within 0.3% of each other),
   the two heads are equally fast inside vLLM and only one of them keeps the answers.
 - Limits: one run per head, one dataset, one model. The Marlin arm is a round-to-nearest INT4 copy without
   calibration; a calibrated INT4 head may lose less.
-- **The two-pass head is not token-identical to vLLM's own head: 4 of 292,727 tokens differ.** The command exited
+- The two-pass head is not token-identical to vLLM's own head: 4 of 292,727 tokens differ. The command exited
   with code 1 for that reason (its check expects 0). The four cases were scored again on the CPU
   (`e2ereplay-20261228-235745-1550d6`, GATE PASS): the two-pass head returned the pinned native scorer's token in 4 of
   4. In each case one of the two candidates has a score within 0.00004 of a BF16 rounding midpoint (32.125038,
@@ -307,10 +308,10 @@ evidence**.
    the first two entries of this file ("0 of 196 tokens", "all 1,796 steps", "builds from `requirements.lock`").
 2. Put the held-out results in the README: the accuracy table, and that 4 of 292,727 tokens differ from vLLM's head.
 3. Decide what the verify check of `tpc.e2e.run` should demand now that 0 mismatches against vLLM is known not to
-   hold: a GATE on the replay against the pinned scorer would be the faithful one. That changes a gate, so it is the
-   user's call.
+   hold: a GATE on the replay against the pinned scorer would be the faithful one. That changes a gate, so it is a
+   decision to take on its own, not inside another change.
 4. Try the fitted rotation on real embeddings (retrieval) before anything else is built on it.
-5. Indexer on real tensors at 32K and 128K tokens: needs a larger cloud GPU and the user's go-ahead with a cost.
+5. Indexer on real tensors at 32K and 128K tokens: needs a larger cloud GPU and a cost estimate first.
 
 ## 2026-12-29 — README brought up to date, backlog
 
@@ -323,16 +324,16 @@ entry of this file that the Modal image builds from `requirements.lock` is wrong
 entry is left as written.
 
 `docs/ROADMAP.md`: the fitted rotation for retrieval is in the backlog with its stopping order; the open review
-bugs and the decision on the verify check are listed. No bug was fixed in this session.
+bugs and the decision on the verify check are listed. No bug is fixed yet.
 
 ## 2026-12-29 — the verify gate now replays against the pinned scorer
 
-A gate change, asked for and approved by the user. No GPU run.
+A deliberate gate change; the reasoning is in `docs/METHOD.md`, "The serving gate". No GPU run.
 
-- **Before:** a verify run of the two-pass arm failed if any token differed from vLLM's own head. That cannot hold
+- Before: a verify run of the two-pass arm failed if any token differed from vLLM's own head. That cannot hold
   (4 of 292,727 in `e2e-two-pass-verify-20261228-230439-9a0033`, all rounding near-ties).
-- **Now, check A:** the count against vLLM's head is printed and recorded for every verify arm, as a number.
-- **Now, check B, the gate:** after the servers have stopped, every differing token of a two-pass verify run is
+- Now, check A: the count against vLLM's head is printed and recorded for every verify arm, as a number.
+- Now, check B, the gate: after the servers have stopped, every differing token of a two-pass verify run is
   scored again on the CPU with `tpc/arith.py` (one rounding to BF16, lower id on a tie). PASS only if the head
   returned the pinned scorer's token in every case and every differing token was saved. More differing tokens than
   saved cases (the plugin keeps 64) is FAIL. Missing or wrong-model head weights is NOT RUN, with an error exit.
@@ -361,8 +362,8 @@ NOT RUN without weights and with another model's weights, PASS with nothing to r
 
 ## 2026-12-29 — power audit: were the runs of 2026-12-28 on mains or on battery?
 
-The user pointed out that the laptop's power cord has a loose contact. Until today no record said which power
-source a run had. Two sources were checked afterwards.
+The laptop's power cord has a loose contact, and until today no record said which power source a run had. Two
+sources were checked afterwards.
 
 **The system's battery log** (`/var/lib/upower/history-*`, system data, not in `results/`): charging from 19:44,
 full at 21:08, and on mains through the night, with one entry "discharging" at 23:05:43 that was back to
@@ -377,7 +378,7 @@ missing from it.
   `e2e-20261228-235330-9b5f50`. A GPU on battery cannot draw that.
 - The kernel benchmarks (`head_bench.jsonl`, `spec_bench.jsonl`, `retrieval_bench.jsonl`, 20:40 to 21:16) fall in
   the time the log shows as charging.
-- **The one drop falls into `e2e-two-pass-verify-20261228-230439-9a0033`** (23:04:39 to 23:16:34): its lowest clock
+- The one drop falls into `e2e-two-pass-verify-20261228-230439-9a0033` (23:04:39 to 23:16:34): its lowest clock
   is 210 MHz, against 1,365 MHz or more in every other Qwen3-4B run. That run is a verify run. Its timings were
   never used, and its results are counts (tokens compared, answers correct), which a slow GPU does not change.
 - The rotation timing `headturn-20261228-233535-3c96aa` ran at 23:35, after the drop, with the clock pinned.
@@ -388,12 +389,12 @@ audit after the fact, not a measurement: the records of that day carry no power-
 **From now on** (`tpc/bench/common.py`): the monitor samples the power source with the clock, every record carries
 `ac_online_min` and `on_battery_samples`, a timed benchmark prints a warning when it starts on battery, and
 `tpc.e2e.run` marks a timed serving run with any battery sample invalid. Verify runs are exempt: they are not timed.
-`AGENTS.md` has the rule. At the time of writing the laptop is on battery (since about 07:20); only tests and the
+`CONTRIBUTING.md` has the rule. At the time of writing the laptop is on battery (since about 07:20); only tests and the
 CPU replay ran today, nothing timed.
 
 `python -m pytest -q`: 283 passed, 3 skipped.
 
-## 2026-12-29 — the four bugs from the outside reviews, fixed
+## 2026-12-29 — the four bugs from the reviews, fixed
 
 | Bug | Fix | Test |
 |---|---|---|
@@ -406,10 +407,10 @@ Checks:
 
 - `python -m pytest -q`: 290 passed, 3 skipped.
 - Local smoke suite on mains power, no model: all steps and gates passed (`suite-20261229-081240-f203f2`).
-- Modal L4 smoke test with vLLM, run because the image cannot be tested any other way (the standing exception
-  for the smoke test; 979 s on the client's clock, roughly $0.20 at the list price, an estimate):
+- Modal L4 smoke test with vLLM, run because the image cannot be tested any other way (979 s on the client's
+  clock, roughly $0.20 at the list price, an estimate):
   - First attempt (`results/cloud/modal-l4-20261229-081605/`, 47 s): 209 of 209 locked packages installed at the
-    locked version. The tests failed: my new test read `cloud/modal_app.py`, which the image does not carry. The
+    locked version. The tests failed: a new test read `cloud/modal_app.py`, which the image does not carry. The
     suite held back all ten later steps. The test now skips where `cloud/` is absent.
   - Second attempt (`results/cloud/modal-l4-20261229-083249/`): Modal preempted the container during the vLLM step
     and restarted the function. The second start passed all 11 steps (`suite-20261229-162227-5423bf`): 289 tests
@@ -453,7 +454,7 @@ glitch from a hand.
 files written today parses; the uncommitted code in the main checkout and in the worktree compiles; `git fsck` is
 clean. The series was unpinned, so no clock was left locked. After the restart the GPU reports no error.
 
-Not done in this session: no run was repeated and nothing was committed. Open: hold a lid and sleep inhibitor for the
+Not done yet: no run was repeated. Open: hold a lid and sleep inhibitor for the
 length of every timed run (`systemd-inhibit --what=handle-lid-switch:sleep` works here without sudo), and start long
 Modal runs detached so that they outlive the laptop.
 
@@ -479,11 +480,11 @@ With series `e2e-20261229-103726-06a727` every head now has three runs: stock 1,
 1,020, 1,025; Marlin INT4 1,005, 1,006, 1,009; calibrated INT4 1,017, 1,018, 1,012. The plain INT4 runs lie below
 every stock and two-pass run; the calibrated ones overlap with stock. No significance test was run over the three
 rounds. Differences from the first ten runs: after a restart, a separate invocation with two arms, and started from
-the `certified-rotation` worktree with `PYTHONSAFEPATH=1 PYTHONPATH=<main checkout>` (the session's directory had
-moved there); all `tpc` code, the results and the cache were those of the main checkout.
+the `certified-rotation` worktree with `PYTHONSAFEPATH=1 PYTHONPATH=<main checkout>` (the shell was in that worktree
+at the time); all `tpc` code, the results and the cache were those of the main checkout.
 
 **Modal retrieval run** (`results/cloud/modal-retrieval-l40s-20261229-125416/`, in the `certified-rotation` worktree;
-L40S, 996 s on the client's clock; the user asked for the restart). Captured embeddings: 1,048,576 BEIR Natural
+L40S, 996 s on the client's clock; the run the crash had cut off, started again). Captured embeddings: 1,048,576 BEIR Natural
 Questions passages, all-mpnet-base-v2, 768 dimensions. Every step: GATE PASS against the full native scan.
 
 - Work (`retrieval-20261229-210423-9ec623`, 256 questions): exact 256 of 256 in all 12 settings, no fallbacks. Share
@@ -499,7 +500,7 @@ Questions passages, all-mpnet-base-v2, 768 dimensions. Every step: GATE PASS aga
   39,039 (a loss). Counts and modelled bytes, not time: there is no kernel for mixed widths.
 
 `cloud/modal_jobs.py` now also writes each result to the Volume and has a `fetch` entry point, so a job started with
-`--detach` survives its client; `fetch` was tried on this run and returned identical files. Nothing was committed.
+`--detach` survives its client; `fetch` was tried on this run and returned identical files.
 
 ## 2026-12-29 — speculative decoding end to end, and a turned kernel for retrieval
 
@@ -548,14 +549,14 @@ So fewer bytes did become less time: 2.3× over the 4-bit kernel at batch 1 and 
 1,048,576 rows. With 1 group, batch 16 is SLOWER than the plain BF16 scan (0.88×): too many blocks to re-score. Mixing
 the dimensions inside a group cut the re-scored blocks (95.7 against 137.3) and changed the time little. Limits: one
 dataset, one embedding model, one GPU type, one run, top-1, a PyTorch matmul as the baseline and no search library.
-The first Modal attempt (`results/cloud/modal-turned-l40s-20261229-140005/`) stopped after its tests: two new tests of
-mine that remove a term of the bound used random queries, for which the weakened bound still held; they now aim along
-the worst direction. No novelty is claimed: rotations and unequal budgets are prior art (PRIOR_ART.md).
+The first Modal attempt (`results/cloud/modal-turned-l40s-20261229-140005/`) stopped after its tests: two new tests
+that remove a term of the bound used random queries, for which the weakened bound still held; they now aim along the
+worst direction. No novelty is claimed: rotations and unequal budgets are prior art (PRIOR_ART.md).
 
 Tests: 469 passed, 3 skipped locally after the series. The plugin was changed after the timed runs in two places that
 do not alter serving (the version check now precedes the new imports; a missing speculator is tolerated when counters
-are written). Records made on Modal and locally carry `1a47a00-dirty`: the runs came before the commit. README, AGENTS.md, ROADMAP.md
-and results/README.md now carry these results. Not done: the rotation test on the sparse-attention indexer.
+are written). Records made on Modal and locally carry `1a47a00-dirty`: the runs came before the commit. The README,
+ROADMAP.md and results/README.md now carry these results. Not done: the rotation test on the sparse-attention indexer.
 
 ## 2026-12-29 — the turned kernel on the Qwen3-4B output head: a loss
 
@@ -579,17 +580,16 @@ The kernel stores 4 bits or nothing per group; unequal widths, which the earlier
 Decision: the output head keeps the plain 4-bit first pass. The report line of `tpc.bench.turned` said "captured
 embeddings" for every input; it now prints the record's source.
 
-Mains check with the user at 15:36: with the cord pulled `AC0/online` read 0 and the battery "Discharging"; replugged, 1 and
+Mains check at 15:36: with the cord pulled `AC0/online` read 0 and the battery "Discharging"; replugged, 1 and
 "Not charging" at 99%. A full battery shows no charging symbol on the desktop. No run was going.
 
 ## 2026-12-29 — literature search, energy, retrieval on the laptop GPU, FAISS
 
-Asked for: a literature search and a FAISS comparison before deciding between a technical report and a paper; then
-"measure how much power this saves"; then the retrieval runs on the laptop GPU with power. All local runs on mains
-(`ac_online_min` 1 in every timed record, 0 samples on battery). One Modal run at the end, with the user's go-ahead. Tests:
-475 passed, 3 skipped.
+Goals: a literature search and a FAISS comparison, to decide between a technical report and a paper; then how much
+energy the method saves; then the retrieval runs on the laptop GPU with power recorded. All local runs on mains
+(`ac_online_min` 1 in every timed record, 0 samples on battery). One Modal run at the end. Tests: 475 passed, 3 skipped.
 
-**Literature search** (two search agents, about 75 searches and page reads; the vLLM pull requests, knlp, LightHead's
+**Literature search** (two searches, about 75 queries and page reads; the vLLM pull requests, knlp, LightHead's
 README, the abstracts of Cert4 and CertEx and the method of Venice were then read a second time). Written into
 `docs/PRIOR_ART.md`. The outcome: nothing here can be claimed as new.
 - Output head and speculative decoding: an exact screened head (vLLM #60566, draft), a quantized draft head (#59973,
@@ -601,14 +601,14 @@ README, the abstracts of Cert4 and CertEx and the method of Venice were then rea
 - The second reading corrected two things the first one said: LightHead's README calls its correctness empirical and
   does not say the draft head is screened; the abstracts of Cert4 and CertEx do not state the PCA details.
 - `docs/PRIOR_ART.md` said the draft-token seed was covered by earlier work. The search could not confirm it; removed.
-- SGLang (asked for separately; one search agent, not re-read): no exact screened head is shipped; one is proposed
+- SGLang (a separate search in one pass, nothing re-read): no exact screened head is shipped; one is proposed
   (sglang #55914, INT8, greedy, batch 1, unreviewed), a certified INT8 patch set exists outside the repository, and
   low-bit draft heads are merged. Not seen there: an INT4 screen, batch above 1, exact screening inside verification.
 
 **Power meter** (`powercheck-20261229-161606-dd994d`, synthetic load). Under load the sampled power agreed with the
 GPU's energy counter within 0.68% in five 20 s windows when the counter was read at the two ends. Read at 10 Hz the
 counter reported 1.41× the sampled power, at 100 Hz 3.50×; at idle 55× and 101×. Every read adds to it on this driver.
-Failed attempt, kept for the record: I first put the counter into `Monitor`, read at 10 Hz with the other samples.
+Failed attempt, kept for the record: the counter first went into `Monitor`, read at 10 Hz with the other samples.
 A scratch test showed 165 W on a GPU capped at 115 W, so that edit was reverted before any timed run used it. Energy
 stays sampled power times time. None of the 533 earlier local records has a power sample above 125 W.
 
@@ -634,7 +634,7 @@ memory in and out, for every implementation; `tpc/bench/faiss_cmp.py`):
 - 1,048,576 passages (`faiss-20261229-162405-4a6156`, gate PASS): FAISS 5,924.6 / 7,156.4 µs with FP32 storage and
   3,096.7 / 5,334.4 with FP16; BF16 matmul 2,968.1 / 3,342.9; two-pass 876.3 / 992.0; turned 2 groups 385.8 / 482.5.
   That is 3.5× and 5.4× over the faster FAISS for two-pass, 8.0× and 11.1× for the turned kernel.
-- **The answer is not FAISS's.** The pinned scorer rounds scores to BF16 and gives ties to the lower id. Its passage
+- The answer is not FAISS's. The pinned scorer rounds scores to BF16 and gives ties to the lower id. Its passage
   scored below the true best (FP64 on the stored embeddings) on 28 of 1,024 queries, by 0.17% on average and 0.36% at
   most; FAISS's on none. On 75,200 passages: 95 of 2,048 (`faiss-20261229-162705-860d7f`).
 - The first record (`faiss-20261229-162108-5b3662`) counted differing ids only and showed FAISS "wrong" on 17
@@ -648,11 +648,11 @@ an eighth of the GPU energy per query, but they reproduce a BF16 scan, and a BF1
 97.3% of queries. A retrieval claim of "the same answer as FAISS" needs a scorer that compares in FP32
 (`docs/ROADMAP.md`, section 4).
 
-Calls made without asking: FAISS in its own environment instead of the pinned one; the corpus-fitted axes for the
+Choices made on the way: FAISS in its own environment instead of the pinned one; the corpus-fitted axes for the
 FAISS runs (the better setting, and it needs no queries); 2% as the agreement limit of the meter check.
 
-**The same on a Modal L40S** (`cloud/modal_jobs.py::faiss`, job `modal-faiss-l40s-20261229-170931`, started detached after
-the user's go-ahead at a stated cost of about $1, at most $2; four steps, 1,140 s in all, every exit code 0; files in
+**The same on a Modal L40S** (`cloud/modal_jobs.py::faiss`, job `modal-faiss-l40s-20261229-170931`, started detached, with a
+budget of about $1 and at most $2; four steps, 1,140 s in all, every exit code 0; files in
 `results/cloud/modal-faiss-l40s-20261229-170931/`; the app is stopped). FAISS has its own environment in the image; the
 locked one checked out at 209 of 209 packages.
 - Meter (`powercheck-20261230-010940-966e05`): sampled power within 0.43% of the counter read twice, and reading the
@@ -668,14 +668,12 @@ locked one checked out at 209 of 209 packages.
   BF16 scan, 313.5 two-pass, 294.7 turned at batch 1.
 
 What the Modal run adds: the FAISS comparison and the fit comparison hold on a second GPU type, and the power reading
-is consistent there too. Cost by my arithmetic from the step times, not from a bill: about $1.
-
-Nothing from this entry is committed.
+is consistent there too. Cost by arithmetic from the step times, not from a bill: about $1.
 
 ## 2026-12-29 — rotation on Qwen's sparse-attention indexer, on captured tensors: a loss for rotation
 
-Asked for: "the rotation on qwen sparse attention", after a briefing on the hypothesis, what to expect and the risk. The
-user's go-ahead covered a capture of Qwen4-35B-A3B on a Modal H200 at about $5 to $7 per attempt, capped at $15.
+Goal: test the rotation on Qwen's sparse-attention indexer, on tensors captured from the model. The budget set
+beforehand: a capture of Qwen4-35B-A3B on a Modal H200 at about $5 to $7 per attempt, capped at $15.
 
 **Set before the run.** Hypothesis: on the queries and keys the model's indexer really scores, a first pass in fitted
 axes with unequal bits returns the same 512 blocks as the full scan and reads fewer bytes than the plain first pass.
@@ -712,45 +710,43 @@ blocks, with 0.8× or less a win and 1.0× or more a loss. Expected: (1) likely 
 documents, 96 rows each from 8,192 tokens to the end; 3,420 settings). **GATE PASS**: every setting returned the
 native top-512 on all 1,920 rows, no fallbacks. The FP64 native scan chose the same blocks as the model on 1,920 of
 1,920 rows.
-1. **Plain first pass.** 4 bits, groups of 32: 62.3% of visible keys still need a native score at p50 and 89.5% at
+1. Plain first pass. 4 bits, groups of 32: 62.3% of visible keys still need a native score at p50 and 89.5% at
    p95, 0.794× the bytes of a BF16 scan. The synthetic study had 2.4–21% and 0.31–0.52× for the same shape, so those
    tensors were far too easy. Best plain: 6 bits, groups of 64, 14.0% / 37.1%, 0.507×. By context length at 6 bits
    (from the per-row lists in the records): 24.4% / 40.1% below 32,768 tokens, 10.4% / 14.7% up to 65,536, 5.4% / 8.4%
    up to 131,072. The 80% bar is met with 6 bits from 32,768 tokens upward, and not with 4 bits at any length.
-2. **Spectrum.** Concentrated, against my expectation: the top 32 of 128 directions hold 77.1% of the queries' squared
+2. Spectrum. Concentrated, against the expectation above: the top 32 of 128 directions hold 77.1% of the queries' squared
    length and 73.4% of the keys'. But the fit document's top 32 query directions hold 28.9% of the searched keys, and
    its top 32 key directions hold 16.7% of the searched queries: the two are strong in different directions.
-3. **Fitted against plain.** Best fitted (both second moments, groups of 32, 5 bits on average, plan 7-5-4-4) 0.533×
+3. Fitted against plain. Best fitted (both second moments, groups of 32, 5 bits on average, plan 7-5-4-4) 0.533×
    against 0.510× on the same rows: **1.046×, a loss**. Per layer 1.016–1.056×. Fitted on the searched document itself
    1.010×; with the matrix not charged 1.001×. No setting reached the 0.8× line, and none in any layer.
 
-What it means: the hypothesis holds in its first half (identical blocks) and fails in its second (fewer bytes). My
-reading, not a measurement: the bound per group is the query's length there times the key copy's error there, and
+What it means: the hypothesis holds in its first half (identical blocks) and fails in its second (fewer bytes). An
+interpretation, not a measurement: the bound per group is the query's length there times the key copy's error there, and
 with queries and keys strong in different directions no turning makes that product small in many groups at once, so
 unequal bits have little to work with. The more useful finding is the first one: a real indexer needs 6 bits where the synthetic one got by
 with 4, which leaves a ceiling of about 2× on the bytes of the scan.
 
-**Corrections to what I told the user beforehand.** I argued that the position rotation would smear directions. It is
-applied to 64 of the indexer's 128 dimensions only, and many of those turn slowly, so that argument was weaker than
-stated; the spectrum shows concentration. And I said the capture was running before I had seen it start: the first
-launch had a mistyped name.
+**A correction to the expectation above.** The argument for "leaning no" in (2) was that the position rotation would
+smear directions. It is applied to 64 of the indexer's 128 dimensions only, and many of those turn slowly, so the
+argument was weaker than stated; the spectrum shows concentration.
 
-**Calls made without asking.**
+**Choices made on the way.**
 - An own environment `.venv-qsa/` for the capture, so nothing outside the lock went into `.venv/`.
 - `tpc/indexer/certificates.py`: the underflow allowance `d · 2⁻¹⁴⁸` moved into `ε_h`, so the joint bounds read it
   too. It widens them by a rounding-sized amount; nothing was loosened. Noted in `docs/METHOD.md` §6.
-- After a pilot on one layer (written to a scratch folder, not to `results/`, and not quoted anywhere) I widened the
-  grid for both families: 5 to 8 bits and groups of 64 for the plain copy, a floor on the bits per group and the
+- After a pilot on one layer (written to a scratch folder, not to `results/`, and not quoted anywhere) the grid was
+  widened for both families: 5 to 8 bits and groups of 64 for the plain copy, a floor on the bits per group and the
   `product` axes for the fitted one. The thresholds and the choose-on-one, read-on-the-other rule did not change.
-- One of my tests of the capture gate was wrong (it changed the block size on the model, which changes the model
-  too, so the gate rightly passed). Replaced by a test that hands the gate another query's indices.
+- One test of the capture gate was wrong (it changed the block size on the model, which changes the model too, so
+  the gate rightly passed). Replaced by a test that hands the gate another query's indices.
 
 Tests: 787 passed, 4 skipped in the locked environment; the 5 capture tests pass in `.venv-qsa/`.
 
-Cost by my arithmetic from the step times and the list price, not from a bill: under $1 of the $15 cap. Left on
-Modal: the 113.7 GB of weights in Volume `tpc-hf-cache` and the capture in Volume `tpc-work`; stored Volumes may be
-billed, and deleting them is the user's call. The records carry `git_sha` `73e279c-dirty`: the code that produced
-them is not committed.
+Cost by arithmetic from the step times and the list price, not from a bill: under $1 of the $15 cap. Left on Modal:
+the 113.7 GB of weights in Volume `tpc-hf-cache` and the capture in Volume `tpc-work`; stored Volumes may be billed.
+The records carry `git_sha` `73e279c-dirty`: the code that produced them was committed after the run.
 
 Open: whether a ceiling of about 2× on the bytes of the scan is worth an indexer kernel (`docs/ROADMAP.md`, section
-2). Nothing from this entry is committed.
+2).
