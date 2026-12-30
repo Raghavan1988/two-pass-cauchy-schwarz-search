@@ -30,7 +30,7 @@ Qwen3-4B on 64 GSM8K questions (14,386 states, output head 151,936 × 2,560).
 | Embedding search, top-1, 1,048,576 passages | Real embeddings, Modal L40S | Exact on every searched query | 3.7–3.8× faster than a BF16 matmul. With the first pass in fitted axes: 6.8–8.7×, reading 0.38× the bytes. **0.88× (slower)** at batch 16 when it reads too little |
 | The same corpus against FAISS's exact GPU search | Real embeddings, laptop GPU and Modal L40S | Exact against the pinned BF16 scorer on every query. **That scorer's passage scores below the true best on 28 of 1,024 queries** (by at most 0.36%); FAISS's on none | Faster than FAISS with FP16 storage by 3.5–5.4× (laptop) and 3.9–4.3× (L40S); with the first pass in turned axes 8.0–11.1× and 8.4–8.6×. GPU energy per query at batch 1 on the laptop: 101 and 44 mJ against 356 |
 | GPU energy per output token inside vLLM | Real requests | As in the vLLM rows above | **−5.5%** on GSM8K (laptop); with a draft model −4.7% (laptop) and −5.2% (Modal L40S). The watts do not change, the time does |
-| Sparse-attention indexer | Synthetic | Exact in all 340 combinations tried | No kernel yet, so no latency. Modelled bytes read with an INT4 first pass: 0.31–0.52× with BF16 keys, 0.58–0.83× with FP8 keys and 4 heads, **above 1× (a loss)** with 64 signed heads |
+| Sparse-attention indexer | Queries and keys captured from Qwen4-35B-A3B (3 documents of 131,072 tokens), and synthetic | Exact on all 1,920 captured rows in every setting, and in all 340 synthetic combinations | No kernel yet, so no latency; bytes read are a model. On captured tensors against a BF16 scan: **0.79× with a 4-bit first pass** (far weaker than the 0.31–0.52× on synthetic tensors), 0.51× with 6 bits. **A first pass in fitted axes read 1.05× the bytes of the best plain one (a loss)** |
 
 In short: the selected ids equalled the pinned native scan everywhere it was tested. It is clearly faster where the
 winner stands apart from the rest, and marginal or slower where scores crowd together or the native values are
@@ -254,8 +254,9 @@ An indexer scores every past key as `gain · Σ_h w_h · relu(q_h · k)` and att
 and four search configurations. All 340 combinations of data, context length, bit width and configuration selected
 exactly the native set, with no fallbacks (`results/indexer_bench.jsonl`).
 
-Whether it saves work is a different question. There is **no indexer kernel**, so the numbers below are the share
-of keys that still need a native score and a model of bytes read, not latency. The tensors are **synthetic**.
+Whether it saves work is a different question. There is **no indexer kernel**, so the numbers in this section are
+the share of keys that still need a native score and a model of bytes read, not latency. The first table is from
+**synthetic** tensors, the second from tensors **captured from a model**.
 
 | Shape | Native keys | First pass | Keys needing a native score | Bytes read against a native scan |
 |---|---|---|---|---|
@@ -286,10 +287,49 @@ What the two published indexers look like, read from source on 2026-12-28:
 | Keys | One per block of tokens; **BF16 by default**, FP8 optional | One per token; FP8 with one power-of-two scale per key |
 | Heads, selection | From the model's configuration | 64 heads of 128 dimensions, top 2,048 |
 
-So Qwen's indexer in its default BF16 form is the promising case, and the DeepSeek-like shape is not. Real keys may
-also be more clustered than these tensors. **Queries and keys captured from a real model on long inputs decide
-this**, and that is the next step ([docs/ROADMAP.md](docs/ROADMAP.md)). The request trace in this repository cannot
-do it: its prompts are a few hundred tokens, and the models measured here have no indexer.
+So Qwen's indexer in its default BF16 form is the promising case, and the DeepSeek-like shape is not. Queries and
+keys captured from a real model on long inputs decide it, and for Qwen's indexer that has now been done.
+
+### On tensors captured from Qwen4-35B-A3B
+
+`tpc/bench/indexer_capture.py` ran Qwen/Qwen4-35B-A3B (transformers 5.27.1, BF16, one Modal H200) over three public
+documents of 131,072 tokens each (LongBench v2) and recorded what its ten indexers scored: 4 query heads of 128
+dimensions, one key per block of 4 tokens, the top 512 blocks of up to 32,768. The script only observes the model.
+Its gate passed in every file: the blocks the model chose are a top-512 of the model's own scores, and the
+recorded queries and keys reproduce those scores to within 3.4e-07 relative in the searched files. `tpc/bench/indexer_turned.py` then
+searched 1,920 rows (10 layers, 2 documents, 96 positions from 8,192 tokens to the end); the third document was used
+only to fit axes and bit plans. Run `indexerturned-20261229-195955-4bbdbd`.
+
+- **Exact everywhere.** All 3,420 recorded settings returned the native top-512 on every row, with no fallbacks.
+  The FP64 native scan also selected the same blocks as the model itself on all 1,920 rows.
+- **A 4-bit first pass prunes poorly on real rows.** The synthetic tensors above were too easy.
+
+| First pass (plain, stored axes) | Bytes per key (native: 256) | Keys needing a native score, p50 / p95 | Bytes read against a native scan |
+|---|---|---|---|
+| 4 bits, groups of 32 | 78 | 62.3% / 89.5% | 0.794× |
+| 5 bits, groups of 32 | 94 | 24.9% / 53.7% | 0.546× |
+| 6 bits, groups of 32 | 110 | 12.6% / 34.7% | 0.520× |
+| **6 bits, groups of 64** | 104 | 14.0% / 37.1% | **0.507×** |
+| 7 bits, groups of 32 | 126 | 8.9% / 27.5% | 0.556× |
+| 8 bits, groups of 32 | 142 | 7.4% / 24.6% | 0.609× |
+
+- **Longer contexts prune better.** With 6 bits and groups of 64 the share of keys needing a native score was
+  24.4% / 40.1% (p50 / p95) below 32,768 tokens, 10.4% / 14.7% from there to 65,536, and 5.4% / 8.4% from there to
+  131,072; the bytes read fell from 0.72× with 2,048 to 4,095 visible blocks to 0.45× with 32,768. The first pass
+  alone costs 0.41× here, so about 0.4× is the floor of this design with BF16 keys.
+- **Turning the axes did not pay.** Queries and keys are concentrated: 32 of 128 directions hold 77.1% of the
+  queries' squared length and 73.4% of the keys' (an even spread would give 25%). But they are concentrated in
+  different directions: the queries' 32 strongest directions hold 28.9% of the keys, and the keys' hold 16.7% of the
+  queries. With axes and bit plans fitted on another document, the best first pass in fitted axes read 0.533× of a
+  native scan against 0.510× for the best plain one on the same rows: **1.046× the bytes, a loss** (1.016–1.056× in
+  each of the ten layers). Before the run, 0.8× or less had been set as a win and 1.0× or more as a loss. Fitted on
+  the searched document itself, which no deployment could do, it was still 1.010×. With the honest fit and the
+  bytes of the turning matrix left out of the count it was 1.001×.
+
+What it means: on a real indexer the method stays exact, a 4-bit copy is not enough, a 6-bit copy roughly halves
+the bytes of the scoring scan at long contexts, and fitted axes add nothing there. Whether a ceiling of about 2×
+on bytes is worth an indexer kernel is open ([docs/ROADMAP.md](docs/ROADMAP.md)). Limits of this evidence: one
+model, three documents, bytes not time, and an FP64 reference scorer rather than a serving backend's arithmetic.
 
 ## Embedding search
 
@@ -474,6 +514,7 @@ python -m tpc.bench.head_adversarial --cache cache/states_qwen3-4b.pt --out resu
 python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt          # add --clock 660 for an equal-clock run
 python -m tpc.bench.spec run --cache cache/states_qwen3-4b.pt
 python -m tpc.bench.indexer run
+python -m tpc.bench.indexer_turned run --captures cache/qsa/<name>  # captured indexer tensors (capture: tpc/bench/indexer_capture.py, in .venv-qsa)
 python -m tpc.bench.retrieval run
 python -m tpc.bench.turned run --cache <states.pt> --fit both      # the turned kernel, axes fitted to queries and to the corpus
 python -m tpc.bench.faiss_cmp run --cache <states.pt>              # against FAISS's exact GPU search (needs .venv-faiss, see the file)
@@ -559,7 +600,8 @@ hour and is billed for as long as it exists.
 - **One GPU, one model family so far.** All real-data numbers are Qwen3-4B on a laptop RTX 4090. Other heads, other
   GPUs and data-centre memory bandwidth may change the balance.
 - **The head kernel is top-1, BF16, greedy.** The PyTorch reference handles top-k and FP32; no kernel does yet.
-- **The indexer evidence is synthetic.** It says nothing about a real model.
+- **The indexer evidence on real data is one model and three documents**, as work counts and modelled bytes. No
+  indexer time has been measured.
 - **The retrieval evidence on real data is one corpus** (1,048,576 passages, one embedding model), top-1 in the
   kernel. Against FAISS it was timed once on each of two GPUs, and the kernels return a BF16 scorer's passage, which
   was not the true nearest one on 2.7% of the queries.

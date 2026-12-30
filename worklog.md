@@ -671,3 +671,86 @@ What the Modal run adds: the FAISS comparison and the fit comparison hold on a s
 is consistent there too. Cost by my arithmetic from the step times, not from a bill: about $1.
 
 Nothing from this entry is committed.
+
+## 2026-12-29 — rotation on Qwen's sparse-attention indexer, on captured tensors: a loss for rotation
+
+Asked for: "the rotation on qwen sparse attention", after a briefing on the hypothesis, what to expect and the risk. The
+user's go-ahead covered a capture of Qwen4-35B-A3B on a Modal H200 at about $5 to $7 per attempt, capped at $15.
+
+**Set before the run.** Hypothesis: on the queries and keys the model's indexer really scores, a first pass in fitted
+axes with unequal bits returns the same 512 blocks as the full scan and reads fewer bytes than the plain first pass.
+Three readings: (1) does the plain 4-bit two-pass prune on real rows (roadmap bar: 80% of keys avoid a native score);
+(2) is the length of real queries and keys concentrated in few directions; (3) fitted against best plain at identical
+blocks, with 0.8× or less a win and 1.0× or more a loss. Expected: (1) likely yes, (2) leaning no, (3) 0.8–1.0×.
+
+**Built.**
+- `tpc/indexer/turned.py`: the indexer search with its first pass in fitted axes (`identity`, `sorted`, `queries`,
+  `keys`, `product`) and an own number of bits per group. The per-head error term and why the joint bounds carry over
+  are in `docs/METHOD.md` §9. `tests/test_indexer_turned.py`: enclosure for 10 matrices × 4 bit plans × 3 bounds,
+  search against the native top-k, and three tests that a removed error term is caught.
+- `tpc/bench/indexer_capture.py`, rewritten. The committed version patched a selection method of an experimental model
+  class and had never run. The new one only observes: forward hooks on the model's indexers and a wrapper that sees
+  the model's own scores. Its gate: the chosen blocks are a top-k of the model's scores, and the recorded queries and
+  keys reproduce those scores. It needs transformers 5.27.1, so it lives in `.venv-qsa/`, apart from the lock.
+- `tpc/bench/indexer_turned.py`: the work study on a capture directory. Axes and bit plans are fitted on the first
+  document and the other documents are searched; the best plain and best fitted settings are chosen on one searched
+  document and read on the other.
+- `cloud/modal_jobs.py`: `qsa_fetch` (CPU: download weights and documents into a Volume) and `qsa_capture` (H200).
+
+**What ran on Modal.**
+- `modal-qsa-fetch-20261229-193814` (CPU): the capture gate passed in the image, 113.7 GB of weights in 307 s.
+- A first launch with a mistyped entry name failed at once; no GPU was rented.
+- `modal-qsa-h200-20261229-195029`: failed after 74 s at model load. transformers asks the Hub for compiled kernels on
+  a GPU, and the job had the Hub switched off. Reproduced on the laptop with a saved tiny model, fixed by loading with
+  `use_kernels=False` (plain PyTorch operations), and the fix was shown to pass on that reproduction first.
+- `modal-qsa-h200-20261229-195337`: **GATE PASS**, 178 s on the client's clock. 0 missing, unexpected or mismatched
+  weights. Next-token check: " Paris", " four" and " cold" each in the top 5. Three LongBench v2 documents of 131,072
+  tokens at 4,125 to 4,423 tokens/s, 960 rows each, 0 rows where the choice or the scores were not reproduced, 30
+  files. The tensors (765 MB) were copied to `cache/qsa/`, which is git-ignored.
+
+**The study** (`indexerturned-20261229-195955-4bbdbd`, local GPU, on mains, data: captured; 10 layers, 2 searched
+documents, 96 rows each from 8,192 tokens to the end; 3,420 settings). **GATE PASS**: every setting returned the
+native top-512 on all 1,920 rows, no fallbacks. The FP64 native scan chose the same blocks as the model on 1,920 of
+1,920 rows.
+1. **Plain first pass.** 4 bits, groups of 32: 62.3% of visible keys still need a native score at p50 and 89.5% at
+   p95, 0.794× the bytes of a BF16 scan. The synthetic study had 2.4–21% and 0.31–0.52× for the same shape, so those
+   tensors were far too easy. Best plain: 6 bits, groups of 64, 14.0% / 37.1%, 0.507×. By context length at 6 bits
+   (from the per-row lists in the records): 24.4% / 40.1% below 32,768 tokens, 10.4% / 14.7% up to 65,536, 5.4% / 8.4%
+   up to 131,072. The 80% bar is met with 6 bits from 32,768 tokens upward, and not with 4 bits at any length.
+2. **Spectrum.** Concentrated, against my expectation: the top 32 of 128 directions hold 77.1% of the queries' squared
+   length and 73.4% of the keys'. But the fit document's top 32 query directions hold 28.9% of the searched keys, and
+   its top 32 key directions hold 16.7% of the searched queries: the two are strong in different directions.
+3. **Fitted against plain.** Best fitted (both second moments, groups of 32, 5 bits on average, plan 7-5-4-4) 0.533×
+   against 0.510× on the same rows: **1.046×, a loss**. Per layer 1.016–1.056×. Fitted on the searched document itself
+   1.010×; with the matrix not charged 1.001×. No setting reached the 0.8× line, and none in any layer.
+
+What it means: the hypothesis holds in its first half (identical blocks) and fails in its second (fewer bytes). My
+reading, not a measurement: the bound per group is the query's length there times the key copy's error there, and
+with queries and keys strong in different directions no turning makes that product small in many groups at once, so
+unequal bits have little to work with. The more useful finding is the first one: a real indexer needs 6 bits where the synthetic one got by
+with 4, which leaves a ceiling of about 2× on the bytes of the scan.
+
+**Corrections to what I told the user beforehand.** I argued that the position rotation would smear directions. It is
+applied to 64 of the indexer's 128 dimensions only, and many of those turn slowly, so that argument was weaker than
+stated; the spectrum shows concentration. And I said the capture was running before I had seen it start: the first
+launch had a mistyped name.
+
+**Calls made without asking.**
+- An own environment `.venv-qsa/` for the capture, so nothing outside the lock went into `.venv/`.
+- `tpc/indexer/certificates.py`: the underflow allowance `d · 2⁻¹⁴⁸` moved into `ε_h`, so the joint bounds read it
+  too. It widens them by a rounding-sized amount; nothing was loosened. Noted in `docs/METHOD.md` §6.
+- After a pilot on one layer (written to a scratch folder, not to `results/`, and not quoted anywhere) I widened the
+  grid for both families: 5 to 8 bits and groups of 64 for the plain copy, a floor on the bits per group and the
+  `product` axes for the fitted one. The thresholds and the choose-on-one, read-on-the-other rule did not change.
+- One of my tests of the capture gate was wrong (it changed the block size on the model, which changes the model
+  too, so the gate rightly passed). Replaced by a test that hands the gate another query's indices.
+
+Tests: 787 passed, 4 skipped in the locked environment; the 5 capture tests pass in `.venv-qsa/`.
+
+Cost by my arithmetic from the step times and the list price, not from a bill: under $1 of the $15 cap. Left on
+Modal: the 113.7 GB of weights in Volume `tpc-hf-cache` and the capture in Volume `tpc-work`; stored Volumes may be
+billed, and deleting them is the user's call. The records carry `git_sha` `73e279c-dirty`: the code that produced
+them is not committed.
+
+Open: whether a ceiling of about 2× on the bytes of the scan is worth an indexer kernel (`docs/ROADMAP.md`, section
+2). Nothing from this entry is committed.

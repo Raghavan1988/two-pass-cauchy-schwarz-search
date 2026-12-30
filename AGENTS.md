@@ -31,7 +31,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | Application | PyTorch reference | GPU kernel | Serving integration | Evidence so far |
 |---|---|---|---|---|
 | Output head | `tpc/linear.py` | `tpc/head/kernel.py` (Triton, top-1, BF16) | vLLM 0.35.0 plugin, greedy only | Real hidden states, local GPU |
-| Sparse-attention indexer | `tpc/indexer/` | None | None | Synthetic tensors only |
+| Sparse-attention indexer | `tpc/indexer/`, and `tpc/indexer/turned.py` with the first pass in fitted axes | None | None | Tensors captured from Qwen4-35B-A3B (3 documents of 131,072 tokens); work counts and modelled bytes, no time |
 | Speculative verification | `tpc/spec.py` | The head kernel at batch n + 1 | vLLM 0.35.0 plugin: greedy verification, and the draft model's head | Real requests, local GPU and Modal L40S |
 | Retrieval | `tpc/retrieval.py`, `tpc/rotated.py` | The head kernel, and `tpc/head/turned.py` with the first pass in fitted axes (top-1, up to 1,048,576 rows) | None | Real embeddings (one corpus), Modal L40S and local GPU; against FAISS on both |
 
@@ -46,7 +46,7 @@ applications, in this order: output head, sparse-attention indexer, speculative 
 | Sleep | A suspend with a job on the GPU crashes the NVIDIA driver, and the lid switch has reported "closed" for a few seconds on its own (2026-12-29) | Every benchmark that takes the GPU lock holds a lid and sleep inhibitor for as long as it runs (`awake` in `tpc/bench/common.py`). Wrap any other long GPU job in `systemd-inhibit --what=handle-lid-switch:sleep` |
 | Energy | NVML's energy counter grows with every read on this driver: read 10 times a second it reported 1.41× the sampled power (`powercheck-20261229-161606-dd994d`) | Energy is sampled power times time (`Monitor`). Never poll the counter; `tpc.bench.power_check` reads it twice per window |
 | sudo | Passwordless for `/usr/bin/nvidia-smi` only | `--clock` works. Nothing else may use sudo |
-| Python | 3.12 in `.venv/`, managed with `uv`. FAISS's GPU build (CUDA 12) lives in `.venv-faiss/`, apart from the pinned environment | Never install into the system or a conda base environment, and never install FAISS into `.venv/` |
+| Python | 3.12 in `.venv/`, managed with `uv`. FAISS's GPU build (CUDA 12) lives in `.venv-faiss/`, and the capture of indexer tensors (transformers 5.27.1, which loads Qwen4-35B-A3B) in `.venv-qsa/`, both apart from the pinned environment | Never install into the system or a conda base environment, and never install FAISS or another transformers into `.venv/` |
 | Pins | torch 2.14.0, triton 3.8.0, vLLM 0.35.0, transformers 5.25.1 (`requirements.lock`) | The vLLM plugin refuses any other vLLM version |
 | Cloud | Modal CLI configured. No RunPod tooling installed | `cloud/modal_app.py` passed its smoke test on an L4 (2026-12-28, and again 2026-12-29 with the image built from `requirements.lock`); `cloud/runpod_bootstrap.sh` is written and untested |
 
@@ -67,6 +67,7 @@ tpc/retrieval.py           embedding search on top of LinearIndex, synthetic cor
 tpc/indexer/reference.py   native indexer scorer; presets for the Qwen-like and DeepSeek-like shapes
 tpc/indexer/certificates.py  three bounds: independent, joint over subsets, joint over active heads
 tpc/indexer/search.py      IndexerIndex, the four configurations, synthetic tensors
+tpc/indexer/turned.py      the same search with its first pass in fitted axes and an own number of bits per group
 tpc/head/kernel.py         the Triton output head (INT4 first pass, BF16 second pass)
 tpc/head/turned.py         the same kernel with its first pass in fitted axes, storing the leading groups only
 tpc/rotated.py             PyTorch reference: certified search in turned axes with unequal bits per group
@@ -80,6 +81,8 @@ tpc/bench/head.py          head latency
 tpc/bench/head_bits.py     work study: could the head's first pass read less? Fewer bits, fewer dimensions, turned axes (work counts; only `turn` is timed)
 tpc/bench/spec.py          speculative verification: step time and seed study
 tpc/bench/indexer.py       indexer pruning study (synthetic, or --capture for real tensors)
+tpc/bench/indexer_capture.py  records the queries and block keys a model's indexers score; runs in .venv-qsa and observes only
+tpc/bench/indexer_turned.py   work study on captured indexer tensors: plain first pass, spectrum, first pass in fitted axes
 tpc/bench/retrieval.py     retrieval: pruning study and kernel time
 tpc/bench/rotation.py      work study of turned axes with unequal bits (PyTorch, no time)
 tpc/bench/turned.py        gate, work and time of the turned kernel
@@ -92,7 +95,7 @@ tpc/bench/suite.py         one entry point for all of it, on any machine
 tpc/e2e/                   start and stop vLLM, streaming client (TTFT, TPOT), runs with four heads (stock, two-pass,
                            Marlin INT4, plain BF16), answer scoring, replay of tokens that differed from vLLM's head
 cloud/modal_app.py         the suite on a Modal GPU
-cloud/modal_jobs.py        single paid jobs on Modal: retrieval, the turned kernel, speculative decoding, FAISS. Each needs the user's go-ahead
+cloud/modal_jobs.py        single paid jobs on Modal: retrieval, the turned kernel, speculative decoding, FAISS, the indexer capture. Each needs the user's go-ahead
 cloud/runpod_bootstrap.sh  the suite on a rented pod (untested)
 traces/gsm8k_200.jsonl     the fixed request trace. Never regenerate it
 traces/gsm8k_heldout.jsonl the other 1,119 GSM8K test questions, not used during development
@@ -129,6 +132,9 @@ uv venv --python 3.12 .venv-faiss && uv pip install --python .venv-faiss/bin/pyt
 python -m tpc.bench.faiss_cmp run --cache <states.pt>                         # against FAISS's exact GPU search
 python -m tpc.bench.power_check run                                           # is the power reading consistent with the energy counter?
 python -m tpc.bench.energy report                                             # joules per token from recorded runs (CPU)
+uv venv --python 3.12 .venv-qsa && uv pip install --python .venv-qsa/bin/python transformers==5.27.1 accelerate torch==2.14.0 pytest
+.venv-qsa/bin/python -m tpc.bench.indexer_capture check                       # gate of the capture script on a tiny random model (CPU)
+python -m tpc.bench.indexer_turned run --captures cache/qsa/<name>            # captured indexer tensors: plain and fitted first pass (work, not time)
 
 python -m tpc.bench.suite --tier smoke --model Qwen/Qwen3-0.6B   # all of the above, short
 modal run cloud/modal_app.py                                     # the smoke tier on a Modal L4

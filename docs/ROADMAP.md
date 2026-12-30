@@ -27,15 +27,27 @@ Ordered by what would change a decision soonest. Tick a box only when its result
 ## 2. Sparse-attention indexer
 
 - [x] Native scorer, three bounds, four configurations, exactness tests. Synthetic pruning study.
-- [ ] **Capture real queries and keys** from a model with a learned indexer and run
-      `python -m tpc.bench.indexer run --capture <file>`. This is the decision point. Everything below waits for it.
-      The capture format is in the docstring of `tpc/bench/indexer.py`.
+- [x] **Capture real queries and keys** from a model with a learned indexer (2026-12-29): Qwen/Qwen4-35B-A3B on
+      three documents of 131,072 tokens, all ten indexed layers, with `tpc/bench/indexer_capture.py` on a Modal H200
+      (job `modal-qsa-h200-20261229-195337`, capture gate PASS). Studied with `tpc/bench/indexer_turned.py`
+      (`indexerturned-20261229-195955-4bbdbd`): exact on all 1,920 rows in all 3,420 settings, no fallbacks.
+- [x] **A first pass in fitted axes with unequal bits** (`tpc/indexer/turned.py`, bound in `docs/METHOD.md` §9):
+      1.046× the bytes of the best plain first pass on captured rows, 1.016–1.056× per layer. A loss by the
+      thresholds set before the run (0.8× a win, 1.0× a loss). Stopped. Queries and keys are each concentrated, but
+      in different directions.
 - [x] Check the assumed score formula for Qwen's indexer against its scoring kernel: a plain sum of `relu(q_h · k)`
       over heads in FP32, BF16 keys by default (vLLM 0.35.0).
-- [ ] Pin one serving backend's arithmetic and tie rule as the native scorer, and read the head count from a real
-      model configuration.
+- [ ] Pin one serving backend's arithmetic and tie rule as the native scorer. Known so far: the model's
+      configuration gives 4 heads of 128 dimensions, one key per 4 tokens and the top 512 blocks, and the FP64
+      reference scan selected the same blocks as the model's own FP32 scorer in transformers 5.27.1 on 1,920 of
+      1,920 captured rows. vLLM's scoring kernel has not been compared on real rows.
 - [ ] If at least about 80% of visible keys avoid a native score on real rows (report p50 and p95): write an indexer
-      kernel. If not: stop, and write up the negative result.
+      kernel. If not: stop, and write up the negative result. **Measured (`indexerturned-20261229-195955-4bbdbd`): not with 4 bits** (37.7% of
+      keys avoided at p50, 10.5% at p95). **With 6 bits, only from 32,768 tokens upward**: 89.6% / 85.3% avoided
+      (p50 / p95) between 32,768 and 65,536 tokens and 94.6% / 91.6% above, but 75.6% / 59.9% below 32,768 tokens.
+      Bytes read against a BF16 scan: 0.507× over all rows, 0.45× at the longest contexts, with a floor of 0.41×.
+      So a kernel would need a 6-bit first pass and could at most about halve the bytes of the scan. Not started:
+      whether that ceiling is worth a kernel is the user's decision.
 - [ ] With FP8 native keys an INT4 first pass can save at most half the bytes. Decide whether that ceiling is worth a
       kernel before writing one.
 - [ ] Masks that serving really applies: the open block, forced local keys, per-request prefixes in a batch.
