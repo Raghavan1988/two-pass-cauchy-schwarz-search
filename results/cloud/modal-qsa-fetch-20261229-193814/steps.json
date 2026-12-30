@@ -1,0 +1,22 @@
+{
+ "check": {
+  "exit_code": 0,
+  "seconds": 20.0,
+  "command": "python -m tpc.bench.indexer_capture check"
+ },
+ "documents": {
+  "exit_code": 0,
+  "seconds": 18.6,
+  "command": "python -m tpc.bench.indexer_capture docs --model Qwen/Qwen4-35B-A3B --tokens 131072 --docs 3 --out /tmp/qsa_docs"
+ },
+ "offline": {
+  "exit_code": 0,
+  "seconds": 12.5,
+  "command": "python -m tpc.bench.indexer_capture docs --model Qwen/Qwen4-35B-A3B --tokens 131072 --docs 3 --out /tmp/qsa_docs"
+ },
+ "download": {
+  "exit_code": 0,
+  "seconds": 339.1,
+  "command": "snapshot_download(Qwen/Qwen4-35B-A3B): 113675734170 bytes"
+ }
+}

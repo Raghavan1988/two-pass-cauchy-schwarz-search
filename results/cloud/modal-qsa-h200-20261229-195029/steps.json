@@ -1,0 +1,12 @@
+{
+ "gpu": {
+  "exit_code": 0,
+  "seconds": 0.0,
+  "command": "NVIDIA H200, 620.70.10, 143771 MiB"
+ },
+ "capture": {
+  "exit_code": 1,
+  "seconds": 69.4,
+  "command": "python -m tpc.bench.indexer_capture run --model Qwen/Qwen4-35B-A3B --out /work/qsa/modal-qsa-h200-20261229-195029 --tokens 131072 --docs 3 --rows 96 --fit-rows 2048 --chunk 2048 --device cuda --budget-min 40.0"
+ }
+}

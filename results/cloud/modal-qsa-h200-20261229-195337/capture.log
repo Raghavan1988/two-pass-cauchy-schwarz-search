@@ -1,0 +1,40 @@
+3 documents of 131072 tokens: [('66fcffd9bb02136c067c94c5', 'Long In-context Learning'), ('66f94f9ebb02136c067c4fde', 'Multi-Document QA'), ('6723a1ccbb02136c067d70b3', 'Single-Document QA')]
+loaded Qwen/Qwen4-35B-A3B as Qwen4MoeForConditionalGeneration with transformers 5.27.1: 0 missing, 0 unexpected, 0 mismatched keys
+model ready in 55 s
+10 indexers (layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]): 4 heads x 128, blocks of 4, top 512 blocks; keys in torch.bfloat16
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+next tokens after 'The capital of France is': [' Paris', ' known', ' __', ' ______', ' ___']
+next tokens after 'Two plus two equals': [' four', ' five', ' ', ' two', ' ______']
+next tokens after 'The opposite of hot is': ['...', ' cold', '\n', ' ...', ' __']
+gate 66fcffd9bb02136c067c94c5 (Long In-context Learning): 4096 tokens in 2 s (2041 tokens/s), 640 rows, 0 unsupported calls, choice wrong on 0, scores not reproduced on 0 (largest relative difference 3.8e-07), top-k of recomputed scores differs on 0; GPU memory peak 105.4 GiB
+GATE PASS (short pass)
+  16384 tokens, 6183 tokens/s
+  32768 tokens, 5820 tokens/s
+  49152 tokens, 5516 tokens/s
+  65536 tokens, 5198 tokens/s
+  81920 tokens, 4902 tokens/s
+  98304 tokens, 4626 tokens/s
+  114688 tokens, 4376 tokens/s
+  131072 tokens, 4147 tokens/s
+capture 66fcffd9bb02136c067c94c5 (Long In-context Learning): 131072 tokens in 32 s (4125 tokens/s), 960 rows, 0 unsupported calls, choice wrong on 0, scores not reproduced on 0 (largest relative difference 3.3e-07), top-k of recomputed scores differs on 0; GPU memory peak 109.8 GiB
+  16384 tokens, 5914 tokens/s
+  32768 tokens, 5875 tokens/s
+  49152 tokens, 5768 tokens/s
+  65536 tokens, 5522 tokens/s
+  81920 tokens, 5239 tokens/s
+  98304 tokens, 4954 tokens/s
+  114688 tokens, 4688 tokens/s
+  131072 tokens, 4438 tokens/s
+capture 66f94f9ebb02136c067c4fde (Multi-Document QA): 131072 tokens in 30 s (4423 tokens/s), 960 rows, 0 unsupported calls, choice wrong on 0, scores not reproduced on 0 (largest relative difference 3.4e-07), top-k of recomputed scores differs on 0; GPU memory peak 109.8 GiB
+  16384 tokens, 5736 tokens/s
+  32768 tokens, 5694 tokens/s
+  49152 tokens, 5601 tokens/s
+  65536 tokens, 5401 tokens/s
+  81920 tokens, 5150 tokens/s
+  98304 tokens, 4886 tokens/s
+  114688 tokens, 4632 tokens/s
+  131072 tokens, 4394 tokens/s
+capture 6723a1ccbb02136c067d70b3 (Single-Document QA): 131072 tokens in 30 s (4368 tokens/s), 960 rows, 0 unsupported calls, choice wrong on 0, scores not reproduced on 0 (largest relative difference 3.1e-07), top-k of recomputed scores differs on 0; GPU memory peak 109.8 GiB
+30 capture files in /work/qsa/modal-qsa-h200-20261229-195337; 166 s in all
+GATE PASS
