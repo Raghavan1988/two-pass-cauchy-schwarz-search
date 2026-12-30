@@ -12,6 +12,12 @@ the user's go-ahead with its expected cost (AGENTS.md, rule 14).
         FAISS's exact GPU search (GpuIndexFlatIP, FP32 and FP16 storage) against the kernels here on the stored embeddings, with the
         meter check and the turned kernel fitted to queries and to the corpus. FAISS runs in an environment of its own in the image.
 
+    modal run --detach cloud/modal_jobs.py::qsa_fetch                      # no GPU: weights, tokenizer and documents into the Volume
+    modal run --detach cloud/modal_jobs.py::qsa_capture [--docs 3] [--gpu H200]
+        The tensors a learned sparse-attention indexer scores (tpc.bench.indexer_capture), from Qwen/Qwen4-35B-A3B on long public
+        documents. That model needs a newer transformers than requirements.lock has, so these two run in an image of their own with
+        its own pins (QSA_PINS). The captured tensors stay in the Volume: `modal volume get tpc-work qsa/<name> cache/qsa/`.
+
 Uploaded to Modal: tpc/, tests/, traces/, pyproject.toml and requirements.lock. Never cache/, results/ or private notes.
 Brought back: results/cloud/<name>/ with the result records and logs. Embeddings stay in the Modal Volume `tpc-work`.
 The image and its check against requirements.lock are those of cloud/modal_app.py.
@@ -81,6 +87,11 @@ image = with_repo(base)
 # locked one stays as it is (tpc/bench/faiss_child.py runs in /opt/faiss, everything else in the locked environment).
 FAISS_PY = "/opt/faiss/bin/python"
 faiss_image = with_repo(base.run_commands("python -m venv /opt/faiss", f"{FAISS_PY} -m pip install --no-cache-dir faiss-gpu==1.16.1 numpy==2.3.5"))
+# Qwen4-35B-A3B loads from transformers 5.26 on; requirements.lock has 5.25.1 for vLLM 0.35.0. The capture only observes the model,
+# so it gets these pins, the ones `.venv-qsa/` was tested with, and nothing of this image is compared with the locked one.
+QSA_PINS = ("torch==2.14.0", "transformers==5.27.1", "accelerate==1.16.0", "huggingface-hub==2.8.0", "hf-xet==1.8.2", "safetensors==0.8.0",
+            "tokenizers==0.23.3", "numpy==2.6.0")
+qsa_image = with_repo(modal.Image.debian_slim(python_version="3.12").uv_pip_install(*QSA_PINS))
 app = modal.App("tpc-jobs", image=image)
 hf_cache = modal.Volume.from_name("tpc-hf-cache", create_if_missing=True)
 work = modal.Volume.from_name("tpc-work", create_if_missing=True)
@@ -209,6 +220,48 @@ def faiss_job(rows: int, git_sha: str, name: str) -> dict:
     return keep(collect(log), name)
 
 
+@app.function(image=qsa_image, timeout=120 * 60, cpu=8, memory=16384, volumes=VOLUMES, max_containers=1)
+def qsa_fetch_job(model: str, tokens: int, docs: int, name: str) -> dict:
+    """No GPU. The capture script's gate on a random model in this image, then the weights, the tokenizer and the documents into
+    the Volume, then the document list again with the Hub switched off, as the GPU job will read it."""
+    import os
+
+    env, log = {**os.environ}, {}
+    if step("check", ["tpc.bench.indexer_capture", "check"], env, log):
+        return keep({**collect(log), "error": "the capture script's gate failed in this image: nothing was downloaded"}, name)
+    from huggingface_hub import snapshot_download
+
+    t0 = time.time()
+    path = pathlib.Path(snapshot_download(model, max_workers=16))
+    size = sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    print(f"{model}: {size / 1e9:.1f} GB in {time.time() - t0:.0f} s at {path}", flush=True)
+    step("documents", ["tpc.bench.indexer_capture", "docs", "--model", model, "--tokens", str(tokens), "--docs", str(docs), "--out", "/tmp/qsa_docs"], env, log)
+    hf_cache.commit()
+    step("offline", ["tpc.bench.indexer_capture", "docs", "--model", model, "--tokens", str(tokens), "--docs", str(docs), "--out", "/tmp/qsa_docs"],
+         {**env, "HF_HUB_OFFLINE": "1"}, log)
+    log["download"] = {"exit_code": 0, "seconds": round(time.time() - t0, 1), "command": f"snapshot_download({model}): {size} bytes"}
+    return keep(collect(log), name)
+
+
+@app.function(image=qsa_image, gpu="H200", timeout=60 * 60, cpu=8, memory=32768, volumes=VOLUMES, max_containers=1)
+def qsa_capture_job(model: str, tokens: int, docs: int, rows: int, fit_rows: int, chunk: int, budget: float, git_sha: str, name: str) -> dict:
+    """The capture itself. Reads the weights from the Volume with the Hub switched off, so a missing file fails at once instead of
+    downloading on the GPU's clock. The script cuts or skips documents to end inside `budget` minutes."""
+    import os
+
+    probe = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
+    print("GPU:", probe.stdout.strip() or probe.stderr.strip(), flush=True)
+    env, log, out = {**os.environ, "HF_HUB_OFFLINE": "1", "TPC_GIT_SHA": git_sha}, {}, f"/work/qsa/{name}"
+    log["gpu"] = {"exit_code": probe.returncode, "seconds": 0.0, "command": probe.stdout.strip()}
+    step("capture", ["tpc.bench.indexer_capture", "run", "--model", model, "--out", out, "--tokens", str(tokens), "--docs", str(docs), "--rows", str(rows),
+                     "--fit-rows", str(fit_rows), "--chunk", str(chunk), "--device", "cuda", "--budget-min", str(budget)], env, log)
+    index = pathlib.Path(out, "captures.json")
+    if index.exists():
+        log.setdefault("_text", {})["captures.json"] = index.read_text()
+    work.commit()
+    return keep(collect(log), name)
+
+
 SPEC = '--speculative-config {"method":"draft_model","model":"%s","num_speculative_tokens":%d}'
 
 
@@ -287,6 +340,26 @@ def faiss(rows: int = 1048576, gpu: str = "L40S", minutes: int = 45):
     print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
     t0 = time.time()
     bring_back(faiss_job.with_options(gpu=gpu, timeout=minutes * 60).remote(rows, sha(), name), name, t0, gpu)
+
+
+@app.local_entrypoint()
+def qsa_fetch(model: str = "Qwen/Qwen4-35B-A3B", tokens: int = 131072, docs: int = 3):
+    """Without a GPU: the weights of the indexer model, its tokenizer and the documents into the Volume `tpc-hf-cache`."""
+    name = time.strftime("modal-qsa-fetch-%Y%m%d-%H%M%S")
+    print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
+    t0 = time.time()
+    bring_back(qsa_fetch_job.remote(model, tokens, docs, name), name, t0, "none")
+
+
+@app.local_entrypoint()
+def qsa_capture(model: str = "Qwen/Qwen4-35B-A3B", tokens: int = 131072, docs: int = 3, rows: int = 96, fit_rows: int = 2048, chunk: int = 2048,
+                budget: float = 40.0, gpu: str = "H200", minutes: int = 55):
+    """Queries and block keys of the model's indexers on long documents. Run `qsa_fetch` first. The tensors stay in the Volume."""
+    name = time.strftime(f"modal-qsa-{gpu.lower()}-%Y%m%d-%H%M%S")
+    print(f"if this client goes away, the result stays on the Volume: modal run cloud/modal_jobs.py::fetch --name {name}", flush=True)
+    print(f"the tensors: modal volume get tpc-work qsa/{name} cache/qsa/", flush=True)
+    t0 = time.time()
+    bring_back(qsa_capture_job.with_options(gpu=gpu, timeout=minutes * 60).remote(model, tokens, docs, rows, fit_rows, chunk, budget, sha(), name), name, t0, gpu)
 
 
 @app.local_entrypoint()
