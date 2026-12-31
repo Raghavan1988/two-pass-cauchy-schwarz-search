@@ -37,7 +37,8 @@ class Selection:
     ids: torch.Tensor             # int64 [M, k]  -1 pads rows with fewer than k valid candidates
     n_exact: torch.Tensor         # int64 [M]     native scores computed
     n_reject: torch.Tensor        # int64 [M]     valid candidates ruled out by a bound, without a native score
-    n_accept: torch.Tensor        # int64 [M]     winners certified without a native score (interval only)
+    n_accept: torch.Tensor        # int64 [M]     winners certified without a native score (interval only). Counted before the
+                                  #               ordering of ordered=True, which then scores them: n_exact includes those reads
     n_tight: torch.Tensor         # int64 [M]     candidates the tighter bound was evaluated on
     fallback: torch.Tensor        # bool  [M]     row took the full native scan
 

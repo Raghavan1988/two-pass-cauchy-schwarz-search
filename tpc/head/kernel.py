@@ -332,6 +332,15 @@ class TwoPassHead:
     Reusable buffers and the five launches. Two tunables: `block_n`, the tokens per tile of the screen (a multiple of 16, with
     N <= 4096 * block_n; 64, 128 and 256 in the recorded runs), and `chunk`, the 16-token blocks one program of the rescore
     kernel handles.
+
+    How to hold one:
+      - The weights are read by every call and must not change after construction. The INT4 copy and the error norms are a
+        snapshot of them, so a changed head would be screened with stale bounds. Build a new head, and compare `fingerprint(w)`
+        if in doubt. (The PyTorch indexes check this on every call; this wrapper does not, to keep the call free of a read-back.)
+      - A call returns the head's own `out` buffer, and `cnt`, `score` and `seed` are buffers of the same kind. The next call
+        overwrites them: clone what has to outlive it.
+      - A call launches its kernels on the current CUDA stream and does not wait for them. Reading the result synchronises, as
+        with any tensor. One head serves one stream at a time: two threads or two streams that share a head race on its buffers.
     """
 
     def __init__(self, w, max_m: int = 16, block_n: int = 64, chunk: int = 32, num_warps: int = 4):

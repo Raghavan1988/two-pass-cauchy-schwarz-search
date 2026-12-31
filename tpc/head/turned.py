@@ -210,7 +210,11 @@ def _turned():
 
 
 class TurnedHead:
-    """Reusable buffers, the turn in PyTorch, and five launches: this module's prep, then kernel.py's screen, seed, rescore and pick."""
+    """
+    Reusable buffers, the turn in PyTorch, and five launches: this module's prep, then kernel.py's screen, seed, rescore and pick.
+    Held like TwoPassHead (see its docstring): the weights and the axes must not change after construction, the returned buffers
+    are overwritten by the next call, and one head serves one CUDA stream at a time.
+    """
 
     def __init__(self, w, v, stored: int, max_m: int = 16, block_n: int = 64, chunk: int = 32, num_warps: int = 4):
         import torch
