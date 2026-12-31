@@ -178,7 +178,9 @@ def test_gate_fails_on_head_weights_that_are_not_the_served_ones(tmp_path, capsy
     d = torch.load(cache)
     d["w"][7, 3] += 0.5                                              # same model name, other numbers
     torch.save(d, cache)
-    g = run.gate(rec, cache, raw, out)
+    g = run.gate(rec, cache, raw, out)                                # the tree replay is refused, and the full kernel's verdict stands
+    assert g["gate"] == "PASS" and g["tree_differ"] is None and "not the ones the server scored with" in g["why"]
+    g = run.gate(_before_check_c(rec), cache, raw, out)               # a record of before: the replay decided, so no verdict from other weights
     assert g["gate"] == "FAIL" and "not the ones the server scored with" in g["why"]
 
 
@@ -216,6 +218,26 @@ def test_step_statistic_keeps_the_measured_window_only(tmp_path):
     assert len(run.decode_steps(p, 8)) == 9 and run.decode_steps(p, 8, (4.0, 7.0)) == [15.0, 16.0, 17.0]
 
 
+def _before_check_c(rec):
+    """The record as a verify run made before the full-kernel comparison existed left it: the tree replay decides such a run."""
+    return {k: v for k, v in rec.items() if k not in ("kernel_verify_rows", "kernel_verify_mismatches", "draft_kernel_mismatches")}
+
+
+def test_the_full_kernel_comparison_decides_and_the_tree_replay_is_a_count(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (1, 0)], differ=2)        # second case: ours is not the tree scorer's token
+    g = run.gate(rec, cache, raw, out)
+    assert g["gate"] == "PASS" and g["decided_by"] == "full kernel" and g["equal_pinned"] == 1 and g["tree_differ"] == 1
+    said = capsys.readouterr().out
+    assert "pruning changed the kernel's token in 0 of" in said and "1 of 2 replayed cases" in said
+    for missing in ({"weights": False}, {"model": "m/Other"}):                       # no weights for the replay: the count is not made, the verdict stands
+        sub = tmp_path / next(iter(missing))
+        sub.mkdir()
+        rec, cache, raw, out = _verify_run(sub, [(0, 1)], differ=1, **missing)
+        g = run.gate(rec, cache, raw, out)
+        assert g["gate"] == "PASS" and g["tree_differ"] is None
+        assert "the tree replay of them was not made" in capsys.readouterr().out
+
+
 def test_gate_passes_when_every_differing_token_is_the_pinned_scorers(tmp_path, capsys):
     import json
 
@@ -230,14 +252,14 @@ def test_gate_passes_when_every_differing_token_is_the_pinned_scorers(tmp_path, 
 
 def test_gate_fails_when_a_differing_token_is_not_the_pinned_scorers(tmp_path, capsys):
     rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (1, 0)], differ=2)        # second case: ours is the runner-up
-    g = run.gate(rec, cache, raw, out)
-    assert g["gate"] == "FAIL" and g["equal_pinned"] == 1
+    g = run.gate(_before_check_c(rec), cache, raw, out)
+    assert g["gate"] == "FAIL" and g["equal_pinned"] == 1 and g["decided_by"] == "tree replay"
     assert "GATE FAIL" in capsys.readouterr().out
 
 
 def test_gate_fails_when_more_tokens_differ_than_cases_were_saved(tmp_path, capsys):
     rec, cache, raw, out = _verify_run(tmp_path, [(0, 1), (0, 1)], differ=3)        # both saved cases are fine, one was not saved
-    g = run.gate(rec, cache, raw, out)
+    g = run.gate(_before_check_c(rec), cache, raw, out)
     assert g["gate"] == "FAIL" and not g["covered"] and g["equal_pinned"] == 2
     said = capsys.readouterr().out
     assert "NOT FULLY COVERED" in said and "GATE PASS" not in said
@@ -245,14 +267,14 @@ def test_gate_fails_when_more_tokens_differ_than_cases_were_saved(tmp_path, caps
 
 def test_gate_without_head_weights_is_not_a_pass(tmp_path, capsys):
     rec, cache, raw, out = _verify_run(tmp_path, [(0, 1)], differ=1, weights=False)
-    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
+    assert run.gate(_before_check_c(rec), cache, raw, out)["gate"] == "NOT RUN"
     said = capsys.readouterr().out
     assert "GATE NOT RUN" in said and "does not exist" in said and "GATE PASS" not in said
 
 
 def test_gate_refuses_the_head_weights_of_another_model(tmp_path, capsys):
     rec, cache, raw, out = _verify_run(tmp_path, [(0, 1)], differ=1, model="m/Other")
-    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"
+    assert run.gate(_before_check_c(rec), cache, raw, out)["gate"] == "NOT RUN"
     assert "GATE PASS" not in capsys.readouterr().out
 
 

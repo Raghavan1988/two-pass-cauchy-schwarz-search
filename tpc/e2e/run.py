@@ -28,17 +28,23 @@ Checks made before any timing is read, and stored in the record:
   measured window. `head_rows` is the number of tokens the arm's head produced in that window, next to `output_tokens`.
 --verify-arms adds one more server per named arm with TPC_HEAD_VERIFY=1: vLLM's own head runs next to the arm's head on
 every step and different tokens are counted, over the measured requests only (warm-up is subtracted). Those runs are for
-correctness and accuracy and are never timed. The answers of a verify run come from the arm's own head. Two checks follow:
+correctness and accuracy and are never timed. The answers of a verify run come from the arm's own head. Three checks follow:
 
   Check A, a number, never pass or fail: how many compared tokens differ from vLLM's own head. It is printed and recorded for
       every verify arm. It cannot be demanded to be zero: vLLM's matmul adds the same products in another order, and a score
       next to a rounding midpoint can round the other way (docs/METHOD.md, "The serving gate").
-  Check B, the gate, for the arms whose promise is the pinned native scorer (two-pass, two-pass-target): every token that differed is scored
-      again on the CPU with the arithmetic of tpc/arith.py (exact products, fixed tree sum, one rounding to the native type,
-      lower id on a tie). GATE PASS only if the arm's head returned the pinned scorer's token in every one of them, and only
-      if every differing token was saved: the plugin keeps a limited number of cases, and a run with more differing tokens
-      than saved cases is GATE FAIL, never a pass on a sample. Without the head weights (--cache, by default
-      cache/states_<model>.pt) the gate is GATE NOT RUN, which also ends the command with an error.
+  Check C, the gate, for the arms of the two-pass kernel (two-pass, two-pass-target): on every row of every step the token is
+      compared with the same kernel's without pruning (prune=False: every block re-scored with the arithmetic of the second
+      pass), on the same state, weights and batch, for the target's head and for a draft model's head. That full scan is the
+      kernel's pinned scorer. GATE PASS only if no row differs, every row the head produced was compared, and the plugin's
+      acceptance rule agreed with vLLM's in every step with draft tokens. GATE NOT RUN, which ends the command with an error,
+      if rows are missing.
+  Check B, a number since 2026-12-31: every token that differed in Check A is scored again on the CPU with the tree of
+      tpc/arith.py (exact products, fixed tree sum, one rounding, lower id on a tie), and the cases in which the head did not
+      return the tree's token are counted. The tree and the kernel's full scan add the same products in different orders and
+      can round a score at a midpoint differently, so this count is not always zero (docs/METHOD.md, "The serving gate"). It
+      needs the head weights (--cache, by default cache/states_<model>.pt); without them it is reported as not made.
+      Verify records made before Check C existed (no kernel_verify_rows) keep the rule of their time: Check B decides them.
       The marlin-int4 arms are approximate and bf16-direct is vLLM's own arithmetic: for those the count of Check A is the result.
 
 The gate runs on the CPU after the last server has stopped and the GPU lock and clock are released, so it cannot touch a timed
@@ -77,7 +83,7 @@ TRACE = REPO / "traces" / "gsm8k_200.jsonl"
 HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4-draft": "marlin-int4-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
 DRAFT_ONLY = ("two-pass-draft", "marlin-int4-draft")                       # arms that change the draft model's head and leave the target's
-PINNED = ("two-pass", "two-pass-target")                                   # arms that promise the pinned native scorer's token: Check B gates them
+PINNED = ("two-pass", "two-pass-target")                                   # arms of the two-pass kernel: the gate applies to them
 GATES = RESULTS / "e2e_replay.jsonl"
 METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p50", "TTFT p50"), ("step_ms_median", "decode step"),
            ("tokens_per_s", "tokens/s"))
@@ -318,13 +324,21 @@ def replay_case(c: dict, w) -> dict:
 
 def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) -> dict:
     """
-    Check B for one verify run of an arm in PINNED. `r` is the run's record. Returns and appends one `e2e_verify_gate` record:
+    The gate of one verify run of an arm in PINNED. `r` is the run's record. Returns and appends one `e2e_verify_gate` record.
+    For a run with the full-kernel comparison (`kernel_verify_rows`), Check C decides (`decided_by`: "full kernel"):
 
-      PASS      every token that differed from vLLM's own head was saved, and in each one the arm's head returned the pinned
-                native scorer's token. A run without any differing token passes with nothing to replay.
-      FAIL      a saved case in which the head did not return the pinned scorer's token, or more differing tokens than saved
-                cases (the plugin keeps a limited number): a sample is never enough to pass.
-      NOT RUN   the run is not a valid verify run with complete counters, or the head weights are missing. Not a pass.
+      PASS      pruning changed the kernel's token in no row, for the target's head and a draft model's, and the acceptance
+                rule agreed with vLLM's. The tree replay of the tokens that differ from vLLM's head is carried along as counts
+                (`cases_replayed`, `equal_pinned`, `tree_differ`).
+      FAIL      a row in which pruning changed the token, or a step in which the acceptance rule was not vLLM's.
+      NOT RUN   the run is not a valid verify run, or not every row the head produced was compared. Not a pass.
+
+    For a record made before that comparison existed, the rule of its time (`decided_by`: "tree replay"):
+
+      PASS      every token that differed from vLLM's own head was saved, and in each one the arm's head returned the tree
+                scorer's token. A run without any differing token passes with nothing to replay.
+      FAIL      a saved case in which the head did not return that token, or more differing tokens than saved cases.
+      NOT RUN   incomplete counters, or the head weights are missing. Not a pass.
 
     The plugin's counters and its saved cases both cover the server's whole life, warm-up included, so the cases are compared with
     the total count and all of them are replayed. Check A (`differ` of `compared`, the measured window) is carried along as a number.
@@ -336,14 +350,14 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
     rid = run_id("e2egate")
     g = {"run_id": rid, "kind": "e2e_verify_gate", "source_run": r["run_id"], "arm": r["arm"], "model": r["model"],
          "compared": r.get("verify_rows"), "differ": r.get("verify_mismatches"), "differ_whole_run": None, "cases_saved": 0, "cases_replayed": 0,
-         "equal_pinned": 0, "covered": False, "gate": "NOT RUN", "why": "", "weights": None}
+         "equal_pinned": 0, "tree_differ": None, "covered": False, "gate": "NOT RUN", "why": "", "weights": None, "decided_by": None}
 
     def done(verdict: str, why: str) -> dict:
         g.update(gate=verdict, why=why)
         append(out, {**g, **environment()})
         share = f" ({100 * g['differ'] / g['compared']:.4f}%)" if g["compared"] else ""
         print(f"{rid}: check A (a number, not a gate): {g['differ']} of {g['compared']} compared tokens differ from vLLM's own head{share}")
-        print(f"{rid}: check B: GATE {verdict}: {why} [{r['arm']}, {r['run_id']}]", flush=True)
+        print(f"{rid}: the gate ({g['decided_by'] or 'not decided'}): GATE {verdict}: {why} [{r['arm']}, {r['run_id']}]", flush=True)
         return g
 
     if r["arm"] not in PINNED:
@@ -359,7 +373,9 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
     g.update(kernel_compared=r.get("kernel_verify_rows"), kernel_differ=r.get("kernel_verify_mismatches"),
              draft_kernel_differ=r.get("draft_kernel_mismatches"), weights_fingerprint=whole.get("weights_fingerprint"))
     kernel = "the full-kernel comparison was not recorded for this run (a record made before that comparison existed)"
-    if r.get("kernel_verify_rows") is not None:                      # pruned against unpruned, same state, weights and batch: every row
+    by_kernel = r.get("kernel_verify_rows") is not None            # Check C decides; without it, the tree replay as before
+    g["decided_by"] = "full kernel" if by_kernel else "tree replay"
+    if by_kernel:                      # pruned against unpruned, same state, weights and batch: every row
         bad = max(whole.get("kernel_verify_mismatches") or 0, r["kernel_verify_mismatches"] or 0) + max(whole.get("draft_kernel_mismatches") or 0, r.get("draft_kernel_mismatches") or 0)
         if r["kernel_verify_rows"] != r["verify_rows"]:
             return done("NOT RUN", f"{r['kernel_verify_rows']} rows were compared with the full kernel, {r['verify_rows']} with vLLM's head")
@@ -380,6 +396,8 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
     if total == 0 and not cases:
         return done("PASS", f"no token differs from vLLM's own head, so there is nothing to replay; {kernel}")
     w, why = _weights(cache, r["model"])
+    if w is None and by_kernel:
+        return done("PASS", f"{kernel}; {total} tokens differ from vLLM's own head and the tree replay of them was not made: {why}")
     if w is None:
         return done("FAIL" if not g["covered"] else "NOT RUN",
                     (f"NOT FULLY COVERED: {total} tokens differ and {len(cases)} cases were saved; and " if not g["covered"] else "") + why)
@@ -388,6 +406,9 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
         from tpc.head.kernel import fingerprint
 
         mine = fingerprint(w[0])
+        if mine != g["weights_fingerprint"] and by_kernel:
+            return done("PASS", f"{kernel}; {total} tokens differ from vLLM's own head and the tree replay of them was not made: the head "
+                                f"weights at hand ({mine}) are not the ones the server scored with ({g['weights_fingerprint']})")
         if mine != g["weights_fingerprint"]:
             return done("FAIL", f"the head weights of the replay ({mine}) are not the ones the server scored with ({g['weights_fingerprint']})")
     for n, c in enumerate(cases):
@@ -399,7 +420,12 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
         print(f"case {n}: {r['arm']} {rec['two_pass_token']}, vLLM {rec['vllm_token']}, pinned scorer {rec['pinned_token']}, FP64 {rec['fp64_token']} | "
               f"before rounding {b['two_pass']:.6f} against {b['vllm']:.6f} | pinned {s['two_pass']:g} against {s['vllm']:g} | "
               f"vLLM's logits {lg['two_pass']} against {lg['vllm']}")
+    g["tree_differ"] = len(cases) - g["equal_pinned"]
     said = f"the head equals the pinned native scorer in {g['equal_pinned']} of {len(cases)} replayed cases"
+    if by_kernel:
+        part = "" if g["covered"] else f" (only {len(cases)} of the {total} differing tokens were saved)"
+        return done("PASS", f"{kernel}; check B, a number: {total} tokens differ from vLLM's own head, and the head returned the tree "
+                            f"scorer's token in {g['equal_pinned']} of {len(cases)} replayed cases{part}")
     if not g["covered"]:
         return done("FAIL", f"NOT FULLY COVERED: {total} tokens differ and only {len(cases)} cases were saved; {said}")
     return done("PASS" if g["equal_pinned"] == len(cases) else "FAIL", f"{said}; all {total} differing tokens were saved; {kernel}")
@@ -528,9 +554,9 @@ def report(series: str | None) -> None:
                                                                   if r.get("draft_kernel_mismatches") is not None else ""))
             g = gates.get(r["run_id"])
             if g:
-                print(f"  check B, the gate ({g['run_id']}): GATE {g['gate']}: {g['why']}")
+                print(f"  the gate ({g['run_id']}, decided by the {g.get('decided_by') or 'tree replay'}): GATE {g['gate']}: {g['why']}")
             elif r["arm"] in PINNED:
-                print(f"  check B, the gate: not run for this record (python -m tpc.e2e.run replay --run {r['run_id']})")
+                print(f"  the gate: not run for this record (python -m tpc.e2e.run replay --run {r['run_id']})")
             else:
                 print(f"  {r['arm']} is not gated on the pinned scorer: the count above is its result")
         if not r["valid"]:
