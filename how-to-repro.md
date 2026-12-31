@@ -312,6 +312,7 @@ time it took on the laptop:
 | `e2e-20261229-090746-fc9bd7` | `--trace traces/svamp_1000.jsonl --requests 1000 --max-tokens 512 --rounds 3 --arms stock,two-pass,marlin-int4,marlin-int4-gptq --verify-arms two-pass,marlin-int4,marlin-int4-gptq` | 90 min | The same on SVAMP |
 | `e2e-20261230-233921-78cee4` | `--trace traces/gsm8k_heldout.jsonl --requests 128 --rounds 3 --arms stock,two-pass,marlin-int4-gptq,bf16-direct --verify` | 20 min | The held-out latency series again from a committed revision, with the calibrated INT4 head: −5.6%, and INT4 0.5% faster |
 | `e2e-20261231-004912-7cd35f` | `--trace traces/gsm8k_heldout.jsonl --requests 1119 --max-tokens 512 --rounds 3 --arms stock,two-pass,marlin-int4-gptq --verify-arms two-pass,marlin-int4-gptq` | 26 min, two verify runs only | The accuracy series again. Its gate failed on 1 of 292,602 tokens, so no timed run was made |
+| `e2e-20261231-114218-ac6f10` | The same arguments | 124 min | The accuracy series from a committed revision, after the gate was redefined. Gate passed; two-pass −5.7%, calibrated INT4 −6.1% |
 
 The `marlin-int4-gptq` arm serves a calibrated 4-bit copy of the head, which has to be built first:
 `python -m tpc.bench.int4_gptq --cache cache/states_qwen3-4b.pt --out cache/head_int4_gptq_qwen3-4b.pt`. That takes
@@ -739,6 +740,7 @@ The runs of 2026-12-30 and 31, from committed revisions:
 | B3 | Head timing at batch 1 to 128 | 902 | 3.39 times faster at batch 1, 1.00 at 64, 0.56 at 128 | `headbench-20261230-225836-459f29` |
 | B5 | vLLM, held-out latency, four heads, verify run first | 1,192 | TPOT p50 −5.6%; calibrated INT4 −6.1%; 0 of 28,922 tokens differ; gate passed | `e2e-20261230-233921-78cee4` |
 | B5 | vLLM, held-out accuracy, verify runs | 1,532 | **`GATE FAIL`**: 3 of 292,602 tokens differ and 1 is not the tree scorer's; pruning changed 0 rows; no timed run | `e2e-20261231-004912-7cd35f` |
+| B5 | vLLM, held-out accuracy, three runs per head, under the new gate | 7,429 | Gate passed, 0 of 292,727 rows changed by pruning; TPOT p50 −5.7%, calibrated INT4 −6.1%; 3,073, 3,073 and 3,054 of 3,357 correct (stock, two-pass, INT4) | `e2e-20261231-114218-ac6f10` |
 | B6 | Speculative decoding, four arms | 2,999 | −1.6%, −3.1%, −4.9%; both gates passed | `e2e-20261230-235913-f18b4e` |
 | B6 | Approximate head on the draft model | 2,025 | −3.1% against −3.2% for the two-pass head | `e2e-20261231-012911-468eaf` |
 | B7 | Rotated first pass, every query (`--stored 1,2,3,4 --fit both`) | 671 | `turned-2e`: 372.8 µs at batch 1, 482.3 µs at batch 16 | `turned-20261230-232626-b43bc3` |
@@ -758,8 +760,8 @@ What was not checked:
 - The larger Modal jobs of C3 were not run again. Their times are from 2026-12-29, before the last edits to
   `cloud/modal_jobs.py` (comments, one renamed variable, and which files count as uncommitted). Of that script only
   `fetch` has run since.
-- The three-run accuracy series of B5 (1,119 questions, and SVAMP) has not been repeated from a committed revision:
-  the gate of its verify run failed on 2026-12-31, as the table says.
+- The SVAMP series of B5 has not been repeated from a committed revision. The 1,119-question series has
+  (`e2e-20261231-114218-ac6f10`), without the round-to-nearest INT4 head.
 - The first run of the rotated kernel on 2026-12-30 (`turned-20261230-231339-53ad57`) ended with an out-of-memory
   error after its gates and mean timings were recorded; `turned-20261230-232626-b43bc3` is the complete one.
 - Nothing was run on a Mac.

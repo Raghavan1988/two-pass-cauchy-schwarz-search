@@ -17,7 +17,8 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
       Store them in a small text form if that matters.
 - [x] Accuracy with three runs per head, a second data set (SVAMP) and a calibrated INT4 head
       (`e2e-20261229-103726-06a727`, `e2e-20261229-090746-fc9bd7`). The round-to-nearest INT4 head lost answers on
-      GSM8K, the calibrated one did not clearly, and on SVAMP no head stood out.
+      GSM8K, the calibrated one did not clearly, and on SVAMP no head stood out. GSM8K repeated from a committed
+      revision with stock, two-pass and calibrated INT4 (`e2e-20261231-114218-ac6f10`): the same picture.
 - [x] The head at batch 17 to 128 (`headbench-20261230-225836-459f29`): 1.95× over the BF16 head at batch 32, 1.30× at
       48, 1.00× at 64, 0.56× at 128. The first pass is loaded once per 16 rows, and the time steps up at 17, 33 and 49.
 - [ ] A first pass that reads its INT4 copy once for more than 16 rows. Until it exists the head is a win up to batch
@@ -148,12 +149,13 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
 - [ ] The headline measurements again from a committed tree. Most records carry a commit id that ends in `-dirty`
       (`results/README.md` says why), and the saved cases of the verify gates are not in the repository. Done on
       2026-12-30 from a fresh clone for the gates, the kernel timings and the short serving series (the last section
-      of `how-to-repro.md` lists the runs). Still open: the long serving series (held-out latency and accuracy,
-      SVAMP, speculative decoding) and the runs on an L40S.
+      of `how-to-repro.md` lists the runs). Open at that point: the long serving series (held-out latency and
+      accuracy, SVAMP, speculative decoding) and the runs on an L40S.
       On 2026-12-30 and 31 the head gate, the adversarial suite, the head up to batch 128, retrieval and FAISS over
       every query, the held-out latency series, speculative decoding and the indexer study were repeated from commits
-      `d9f7d4e` and `0504c1d` (`docs/RESULTS.md`, section 7), retrieval and speculative decoding also on an L40S. Still open: SVAMP, and the held-out accuracy series, whose
-      gate failed (section 1).
+      `d9f7d4e` and `0504c1d` (`docs/RESULTS.md`, section 7), retrieval and speculative decoding
+      also on an L40S. The held-out accuracy series followed on 2026-12-31 from `9fddae2`
+      (`e2e-20261231-114218-ac6f10`, gate passed). Still open: SVAMP.
 - [ ] Records name the model, and since 2026-12-31 its revision. The tokenizer, the data set revision and the
       capture files are not pinned by a hash yet.
 

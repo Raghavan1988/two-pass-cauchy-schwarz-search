@@ -647,7 +647,8 @@ GATE PASS). The INT4 head is the calibrated one this time.
 The third serving series was to repeat the accuracy table of section 1 with three runs per head: all 1,119
 held-out questions, up to 512 tokens, stock, two-pass and the calibrated INT4 head (`e2e-20261231-004912-7cd35f`).
 Its verify runs come first, and **the gate of the two-pass head failed** (`e2egate-20261231-011439-46b961`), so no
-timed run was started and this series has no latency and no three-run accuracy.
+timed run was started and this series has no latency and no three-run accuracy. The series was run again after the
+gate was redefined (last points below); the result is in the next part.
 
 | Check, two-pass head, 292,602 rows | Result |
 |---|---|
@@ -683,6 +684,30 @@ The failing row, from the gate's record:
   decided by the tree replay and passed under it.
 - From the two verify runs, one run each: the two-pass head answered 1,026 of 1,119 correctly and the calibrated
   INT4 head 1,018. The calibrated INT4 head differs from vLLM's head on 1,745 of 293,778 tokens (0.59%).
+
+### The accuracy series, run again: three runs per head
+
+The same series after that decision, from commit `9fddae2` (`e2e-20261231-114218-ac6f10`): all 1,119 held-out GSM8K
+questions, Qwen3-4B, up to 512 tokens, 8 in flight, laptop on mains, driver 580.196.11, clock not pinned. The verify
+runs came first and the gate passed (`e2egate-20261231-120901-752df7`): pruning changed 0 of 292,727 rows.
+
+| Head | Correct of 1,119, three runs | Sum of 3,357 | Time per output token, p50, ms | Against stock |
+|---|---|---|---|---|
+| Stock | 1,027, 1,019, 1,027 | 3,073 | 17.282, 17.326, 17.299 | |
+| Two-pass | 1,024, 1,023, 1,026 | 3,073 | 16.305, 16.303, 16.332 | −5.7% |
+| Marlin INT4, calibrated | 1,015, 1,014, 1,025 | 3,054 | 16.250, 16.242, 16.252 | −6.1% |
+
+- Two-pass is faster than stock, and its accuracy cannot be told apart from stock's.
+- Calibrated INT4 is 0.4% faster than two-pass, and faster in every run. What two-pass offers against it is the full
+  scan's token, not speed.
+- Calibrated INT4 has 19 fewer correct answers in total, but its runs overlap the stock runs. Against the first stock
+  run the sign test gives p = 0.06, 0.04 and 0.86. No test was run over the three rounds together. This series does
+  not show an accuracy cost for calibrated INT4, and does not rule one out.
+- Tokens that differ from vLLM's own head in the verify runs: two-pass 4 of 292,727, all 4 the tree scorer's token;
+  calibrated INT4 1,745 of 293,778 (0.59%).
+- It agrees with the series of section 1 (`e2e-20261229-103726-06a727`), where two-pass was 5.5% faster than stock.
+- A first attempt the same morning (`e2e-20261231-064746-4aa9fd`) has only its two-pass verify run, whose gate passed
+  (`e2egate-20261231-070159-66ecff`). The NVIDIA driver was upgraded while it ran, which probably ended it.
 
 ### Speculative decoding with a draft-only arm
 
