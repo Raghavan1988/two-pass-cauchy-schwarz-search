@@ -258,7 +258,7 @@ draft model gets a second two-pass head over its own weights (151,936 × 1,024).
 
 An indexer scores every past key as `gain · Σ_h w_h · relu(q_h · k)` and attention reads only the top-k keys.
 `tpc/indexer/` has a native scorer, three certified bounds (including one that stays sound for negative head weights)
-and four search configurations. All 388 records in `results/indexer_bench.jsonl` (synthetic tensors: shapes, context
+and four search configurations. Every record in `results/indexer_bench.jsonl` (synthetic tensors: shapes, context
 lengths, bit widths and configurations) selected exactly the native set, with no fallbacks.
 
 Whether it saves work is a different question. There is no indexer kernel, so the numbers in this section are

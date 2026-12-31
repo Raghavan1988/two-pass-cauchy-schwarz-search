@@ -109,7 +109,10 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
       or a data-centre GPU with a board-level sensor).
 - [ ] First use of `cloud/runpod_bootstrap.sh` on a rented RTX 4090, to compare a desktop card with the laptop one.
 - [ ] The headline measurements again from a committed tree. Most records carry a commit id that ends in `-dirty`
-      (`results/README.md` says why), and the saved cases of the verify gates are not in the repository.
+      (`results/README.md` says why), and the saved cases of the verify gates are not in the repository. Done on
+      2026-12-30 from a fresh clone for the gates, the kernel timings and the short serving series (the last section
+      of `how-to-repro.md` lists the runs). Still open: the long serving series (held-out latency and accuracy,
+      SVAMP, speculative decoding) and the runs on an L40S.
 
 ## Stopping rules
 
