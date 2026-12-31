@@ -48,13 +48,15 @@ def main() -> None:
         elif cmd["do"] == "time":
             ix, qs = index[cmd["impl"]], [np.ascontiguousarray(x[b]) for b in pick[f"m{cmd['m']}"]]
             for seconds in (cmd["warm"], cmd["seconds"]):
-                n, t0 = 0, time.monotonic()
+                n, t0, each = 0, time.monotonic(), []
                 while time.monotonic() - t0 < seconds:
-                    for q in qs:
+                    for q in qs:                                      # whole passes over every query
+                        c0 = time.perf_counter()
                         ix.search(q, 1)
+                        each.append((time.perf_counter() - c0) * 1e6)
                     n += len(qs)
                 t1 = time.monotonic()
-            say({"calls": n, "t0": t0, "t1": t1})
+            say({"calls": n, "t0": t0, "t1": t1, "each_us": each})
 
 
 if __name__ == "__main__":

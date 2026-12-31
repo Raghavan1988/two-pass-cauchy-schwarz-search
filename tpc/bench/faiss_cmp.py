@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from statistics import median
 
-from tpc.bench.common import RESULTS, Monitor, append, environment, gpu_lock, graph_of, order, run_id
+from tpc.bench.common import RESULTS, SAMPLING, Monitor, append, environment, gpu_lock, graph_of, order, passes, print_tails, run_id, tail
 
 OUT = RESULTS / "faiss_bench.jsonl"
 FAISS = ("faiss-fp32", "faiss-fp16")
@@ -67,7 +67,7 @@ def run(a) -> int:
     import numpy as np
     import torch
 
-    from tpc.head.kernel import GROUP, SEED_BLOCK, TwoPassHead
+    from tpc.head.kernel import GROUP, TwoPassHead, whole_blocks
     from tpc.head.turned import TurnedHead, axes
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -77,13 +77,13 @@ def run(a) -> int:
         d = torch.load(a.cache, map_location="cpu")
         h, seq = d["h"], d["seq"].long()
         cut = int(seq.unique().median())                              # queries at or below the median only fit the axes
-        n = min(len(d["w"]) if not a.rows else a.rows, SEED_BLOCK * a.block_n) // a.block_n * a.block_n
-        w0, x0, fit = d["w"][:n], h[seq > cut], h[seq <= cut].cuda()
+        wp, n = whole_blocks(d["w"].to(torch.bfloat16), a.block_n, a.rows)                # every row, or the prefix that --rows asks for
+        w0, x0, fit = d["w"][:n], h[seq > cut], h[seq <= cut].cuda()                         # FAISS and the true scores: the real rows
         k = w0.shape[1]
-        w, xc = w0.to(torch.bfloat16).cuda().contiguous(), x0.to(torch.bfloat16).contiguous()
+        w, xc = wp.cuda().contiguous(), x0.to(torch.bfloat16).contiguous()                   # the kernel: filled up to whole blocks of 16
         x = xc.cuda()
         common = {"run_id": rid, "kind": "faiss_bench", "data": "captured", "states": d["src"], "stored_dtype": str(w0.dtype).replace("torch.", ""),
-                  "fit_rows": len(fit), "searched": len(x), "n": n, "k": k, "block_n": a.block_n, "timing": "blocking call, host memory in and out", "turned_fit": a.fit, **environment()}
+                  "fit_rows": len(fit), "searched": len(x), "n": n, "corpus_rows": len(d["w"]), "k": k, "block_n": a.block_n, "timing": "blocking call, host memory in and out", "turned_fit": a.fit, **environment()}
         print(f"{rid}: {n} rows x {k}, stored as {common['stored_dtype']}; {len(x)} queries searched. {d['src']}")
 
         # ---- whose answer ----
@@ -114,8 +114,7 @@ def run(a) -> int:
         np.save(tmp / "queries.npy", x0.float().numpy())
         picks = {}
         for m in ms:
-            gen = torch.Generator().manual_seed(m)
-            picks[f"m{m}"] = torch.stack([torch.randperm(len(x), generator=gen)[:m] for _ in range(20)]).numpy()
+            picks[f"m{m}"] = passes(len(x), m, m).numpy()                 # every query, hard ones included
         np.savez(tmp / "batches.npz", **picks)
         child = subprocess.Popen([a.faiss_python, str(Path(__file__).with_name("faiss_child.py")), str(tmp / "corpus.npy"), str(tmp / "queries.npy"),
                                   str(tmp / "batches.npz")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -184,17 +183,22 @@ def run(a) -> int:
                         for impl in order(tuple(timed), rnd):
                             if impl in FAISS:
                                 r = ask({"do": "time", "impl": impl, "m": m, "warm": 1.0, "seconds": a.seconds})
-                                calls, t0, t1 = r["calls"], r["t0"], r["t1"]
+                                calls, t0, t1, each = r["calls"], r["t0"], r["t1"], r["each_us"]
                             else:
                                 for seconds in (1.0, a.seconds):
-                                    calls, t0 = 0, time.monotonic()
+                                    calls, t0, each = 0, time.monotonic(), []
                                     while time.monotonic() - t0 < seconds:
-                                        for q in qs:
+                                        for q in qs:                  # whole passes only: every query weighs the same
+                                            c0 = time.perf_counter()
                                             go[impl, m](q)
+                                            each.append((time.perf_counter() - c0) * 1e6)
                                         calls += len(qs)
                                     t1 = time.monotonic()
                             append(OUT, {**common, "record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6,
-                                         **mon.summary(t0, t1)})
+                                         "batches": len(qs), "sampling": SAMPLING, **mon.summary(t0, t1)})
+                            if rnd == a.rounds - 1:                   # the spread over the batches, host clock, last round
+                                append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(qs), "sampling": SAMPLING,
+                                             "tail_iters": len(each) // len(qs), **tail(each)})
         finally:
             try:
                 child.stdin.write(json.dumps({"do": "quit"}) + "\n")
@@ -239,6 +243,9 @@ def report(rid: str | None) -> None:
         print(f"batch {m}: {'implementation':<14}{'us':>9}{'vs the faster FAISS':>21}{'watts':>8}{'mJ per call':>13}")
         for i, v in t.items():
             print(f"          {i:<14}{v:>9.1f}{base / v:>20.2f}x" + (f"{p[i]:>8.1f}{p[i] * v / 1e3:>13.2f}" if i in p else ""))
+    print_tails(recs)
+    if kern and not kern[0].get("sampling"):
+        print("  timed on 20 random batches per size (a record made before 2026-12-30): at batch 1 that is 20 of the queries")
     print(f"gate: {ids['gate']} (the two-pass and turned kernels against the pinned scorer, through the blocking path)")
 
 

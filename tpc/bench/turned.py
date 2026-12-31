@@ -28,7 +28,8 @@ import argparse
 import json
 from statistics import median
 
-from tpc.bench.common import RESULTS, Monitor, append, drive, environment, gpu_lock, graph_of, order, run_id
+from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_call, environment, gpu_lock, graph_of, order, passes, print_tails,
+                              run_id, tail)
 
 OUT = RESULTS / "turned_bench.jsonl"
 
@@ -36,7 +37,7 @@ OUT = RESULTS / "turned_bench.jsonl"
 def run(a) -> int:
     import torch
 
-    from tpc.head.kernel import GROUP, SEED_BLOCK, SUB, TwoPassHead
+    from tpc.head.kernel import GROUP, SUB, TwoPassHead, whole_blocks
     from tpc.head.turned import TurnedHead, axes
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -48,11 +49,13 @@ def run(a) -> int:
         cut = int(seq.unique().median())
         fit, x = h[seq <= cut].cuda(), h[seq > cut].to(torch.bfloat16).cuda()
         w = d["w"]
-        n = min(len(w) if not a.rows else a.rows, SEED_BLOCK * a.block_n) // a.block_n * a.block_n
-        w = w[:n].to(torch.bfloat16).cuda().contiguous()
+        available = len(w)
+        w, real = whole_blocks(w.to(torch.bfloat16), a.block_n, a.rows)                  # every row, or the prefix that --rows asks for
+        w, n = w.cuda().contiguous(), len(w)
         k = w.shape[1]
         g = k // GROUP
         common = {"run_id": rid, "kind": "turned_bench", "data": "captured", "states": d["src"], "fit_rows": len(fit), "searched": len(x), "n": n,
+                  "rows_searched": real, "corpus_rows": available,
                   "k": k, "groups": g, "block_n": a.block_n, **environment()}
         print(f"{rid}: {n} rows x {k} BF16, {g} groups of {GROUP}; axes fitted on {len(fit)} queries, {len(x)} other queries searched. {d['src']}")
         plain = TwoPassHead(w, max_m=max(ms), block_n=a.block_n)
@@ -62,7 +65,7 @@ def run(a) -> int:
         heads = {"two-pass": (plain, g, None, None)}
         fits = {"queries": fit} if a.fit in ("queries", "both") else {}
         if a.fit in ("corpus", "both"):
-            pick = torch.randperm(n, generator=torch.Generator().manual_seed(0))[:a.fit_rows].cuda()
+            pick = torch.randperm(real, generator=torch.Generator().manual_seed(0))[:a.fit_rows].cuda()
             fits["corpus"] = w[pick].float()
             common["corpus_fit_rows"] = len(pick)
         for src, sample in fits.items():
@@ -97,8 +100,7 @@ def run(a) -> int:
             print(f"{name:<19}{stored:>7}{'' if even is None else 'yes' if even else 'no':>6}{head.bytes_read / 1e6:>9.1f}{rec['bytes_ratio']:>7.2f}   " + "   ".join(cells), flush=True)
         fns = {"bf16": lambda q: torch.nn.functional.linear(q, w).float().argmax(-1), **{name: heads[name][0] for name in timed}}
         for m in ms:
-            gen = torch.Generator().manual_seed(m)
-            xs = [x[torch.randperm(len(x), generator=gen)[:m].to(x.device)].contiguous() for _ in range(20)]
+            xs = [x[b.to(x.device)].contiguous() for b in passes(len(x), m, m)]              # every query, hard ones included
             graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), len(xs)) for i in fns}
             for rnd in range(a.rounds):
                 for impl in order(tuple(fns), rnd):
@@ -106,8 +108,11 @@ def run(a) -> int:
                         drive(graphs[impl], len(xs), 1.0)
                         calls, t0, t1 = drive(graphs[impl], len(xs), a.seconds)
                     append(OUT, {**common, "record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6,
-                                 **mon.summary(t0, t1)})
+                                 "batches": len(xs), "sampling": SAMPLING, **mon.summary(t0, t1)})
             del graphs
+            for impl, f in fns.items():                               # the spread over the batches: each one timed alone
+                append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING,
+                             **tail(each_call(lambda j, f=f: f(xs[j]), len(xs), 3))})
     report(rid)
     print("GATE PASS" if ok else "GATE FAIL (a setting whose gate failed was not timed)")
     return int(not ok)
@@ -140,6 +145,9 @@ def report(rid: str | None) -> None:
             print(f"          {i:<19}{v:>9.1f}{t['bf16'] / v:>15.2f}x{t['two-pass'] / v:>20.2f}x"
                   + (f"{p[i]:>8.1f}{p[i] * v / 1e3:>13.2f}" if i in p else f"{'':>21}")
                   + (f"{wk['bytes_ratio']:>11.2f}x{wk[f'blocks_mean_m{m}']:>18.1f}" if wk else ""))
+    print_tails(recs)
+    if kern and not kern[0].get("sampling"):
+        print("  timed on 20 random batches per size (a record made before 2026-12-30): at batch 1 that is 20 of the queries")
     bad = [i for i, r in work.items() if r["gate"] != "PASS"]
     print("gate: every timed setting returned the id of the full rescore on every searched query" + (f"; NOT TIMED, gate failed: {bad}" if bad else ""))
 

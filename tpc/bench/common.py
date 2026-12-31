@@ -274,6 +274,42 @@ def each_call(fn, n_inputs: int, iters: int) -> list[float]:
     return out
 
 
+SAMPLING = "every query once per pass, shuffled; the last batch is filled from the start of the same order"
+
+
+def passes(n: int, m: int, seed: int):
+    """
+    Batches of m that together hold every one of n queries: a shuffled order cut into ceil(n / m) batches, int64 [B, m]. A timed
+    pass over these weighs every query equally, the hard ones included. (Until 2026-12-30 the retrieval benchmarks timed 20
+    random batches per size: at batch 1 that is 20 of the queries, and a rare query that needs thousands of blocks was usually
+    not among them.)
+    """
+    import torch
+
+    order_ = torch.randperm(n, generator=torch.Generator().manual_seed(seed))
+    return order_[torch.arange(-(-n // m) * m) % n].reshape(-1, m)       # the last batch is filled from the start of the order
+
+
+def tail(us: list[float]) -> dict:
+    """Per-call times of every batch of a pass, as record fields."""
+    q = quantiles(us, (0.5, 0.95, 0.99))
+    return {"us_call_mean": q["mean"], "us_call_p50": q["p50"], "us_call_p95": q["p95"], "us_call_p99": q["p99"], "us_call_max": q["max"], "calls_timed": q["n"]}
+
+
+def print_tails(recs: list[dict]) -> None:
+    """The per-call table of a retrieval report: one graph per batch, each replay timed alone on the GPU."""
+    rows = [r for r in recs if r.get("record") == "tail"]
+    if not rows:
+        return
+    print("each batch timed alone (microseconds per call over every batch of a pass; the mean above is the figure to compare):")
+    for m in sorted({r["m"] for r in rows}):
+        print(f"batch {m}: {'':<19}{'mean':>9}{'p50':>9}{'p95':>9}{'p99':>9}{'max':>10}{'batches':>9}")
+        for r in rows:
+            if r["m"] == m:
+                print(f"          {r['impl']:<19}{r['us_call_mean']:>9.1f}{r['us_call_p50']:>9.1f}{r['us_call_p95']:>9.1f}{r['us_call_p99']:>9.1f}"
+                      f"{r['us_call_max']:>10.1f}{r['calls_timed'] // max(1, r.get('tail_iters', 1)):>9}")
+
+
 def drive(g, calls: int, seconds: float) -> tuple[int, float, float]:
     """Replay a graph for `seconds`. Returns (calls made, t0, t1) on the host clock, synchronised at both ends."""
     import torch

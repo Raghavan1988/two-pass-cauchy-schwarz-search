@@ -22,7 +22,8 @@ import json
 import sys
 from statistics import median
 
-from tpc.bench.common import RESULTS, Monitor, append, drive, environment, gpu_lock, graph_of, order, run_id
+from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_call, environment, gpu_lock, graph_of, order, passes, print_tails,
+                              run_id, tail)
 
 OUT = RESULTS / "retrieval_bench.jsonl"
 KERNEL_ROWS = 262144
@@ -62,16 +63,17 @@ def work(corpus, q, bits: int, ks: list[int]) -> tuple[list[dict], int]:
 def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int = 64) -> tuple[list[dict], int]:
     import torch
 
-    from tpc.head.kernel import SEED_BLOCK, SUB, TwoPassHead
+    from tpc.head.kernel import SEED_BLOCK, SUB, TwoPassHead, whole_blocks
 
-    w = corpus[: min(len(corpus), SEED_BLOCK * block_n) // block_n * block_n].to(torch.bfloat16).contiguous()
+    w, real = whole_blocks(corpus.to(torch.bfloat16), block_n, min(len(corpus), SEED_BLOCK * block_n))     # every row, up to what the kernel holds
+    if real < len(corpus):
+        print(f"kernel: the first {real} of {len(corpus)} rows (the most a kernel with block_n = {block_n} holds)", flush=True)
     x = q.to(torch.bfloat16)
     head = TwoPassHead(w, max_m=max(ms), block_n=block_n)
     fns = {"bf16": lambda v: torch.nn.functional.linear(v, w).float().argmax(-1), "two-pass": head}
     out, bad = [], 0
     for m in ms:
-        g = torch.Generator().manual_seed(m)
-        xs = [x[torch.randperm(len(x), generator=g)[:m].to(x.device)].contiguous() for _ in range(20)]
+        xs = [x[b.to(x.device)].contiguous() for b in passes(len(x), m, m)]                  # every query, hard ones included
         errors, blocks = 0, []
         for v in xs:                                                    # the gate of this batch size, before anything is timed
             full = head(v, prune=False).clone()
@@ -89,8 +91,11 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int =
                     calls, t0, t1 = drive(graphs[impl], len(xs), seconds)
                 out.append({"record": "kernel", "m": m, "round": rnd, "impl": impl, "prune_errors": errors, "us_per_call": (t1 - t0) / calls * 1e6,
                             "kernel_rows": len(w), "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // SUB, "block_n": block_n,
-                            **mon.summary(t0, t1)})
+                            "batches": len(xs), "sampling": SAMPLING, "corpus_rows": len(corpus), "rows_searched": real, **mon.summary(t0, t1)})
         del graphs
+        for impl, f in fns.items():                                     # the spread over the batches: each one timed alone
+            out.append({"record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING, "kernel_rows": len(w),
+                        **tail(each_call(lambda j, f=f: f(xs[j]), len(xs), 3))})
     return out, bad
 
 
