@@ -1004,3 +1004,35 @@ Not done:
 
 Cloud: two Modal L40S jobs, `modal-faiss-l40s-20261230-225454` (1,330 s of steps) and
 `modal-spec-l40s-20261230-225539` (2,556 s of steps), about 65 minutes of GPU time together.
+
+### 2026-12-31 — Retrieval traffic walkthrough
+
+Reviewed the method and existing captured BEIR/NQ run `turned-20261230-232626-b43bc3` for an explanation. At batch one, the corpus-fitted two-group screen read a modelled 171,966,464 bytes of packed rows and rescored 70.62 blocks on average. All 1,024 ids matched the kernel's full BF16 scan (lower id wins ties). The smaller screen saved more row traffic than the additional rescoring cost. No new benchmark ran.
+
+Created and visually checked the ten-page study deck in `docs/two-pass-ranking.pdf` using the same captured run. It separates modelled row reads from measured kernel time. Corrected blank pages and clipped text in the first export.
+
+### 2026-12-31 — The three-run accuracy series from a committed revision
+
+Laptop, mains in every record (`ac_online_min` = 1, no battery samples), commit `9fddae2`, driver 580.196.11, clock not
+pinned. Captured requests: all 1,119 held-out GSM8K questions, Qwen3-4B, 8 in flight, up to 512 tokens.
+
+- `powercheck-20261231-113709-a4d041` (synthetic load): on the new driver the sampled power and the energy counter
+  read twice agree within 0.83% under load. `nvidia-smi` had shown 593 W on the idle GPU before the check, 5.8 W after.
+- `e2e-20261231-114218-ac6f10`, verify runs first. `e2egate-20261231-120901-752df7`: GATE PASS, pruning changed 0 of
+  292,727 rows; 4 tokens differ from vLLM's head, all 4 the tree scorer's token. Calibrated INT4 differs on 1,745 of
+  293,778.
+
+| Head | Correct of 1,119, three timed runs | Sum of 3,357 | Time per output token, p50, ms | Against stock |
+|---|---|---|---|---|
+| Stock | 1,027, 1,019, 1,027 | 3,073 | 17.282, 17.326, 17.299 | |
+| Two-pass | 1,024, 1,023, 1,026 | 3,073 | 16.305, 16.303, 16.332 | -5.7% |
+| Marlin INT4, calibrated | 1,015, 1,014, 1,025 | 3,054 | 16.250, 16.242, 16.252 | -6.1% |
+
+Meaning: two-pass is faster than stock with no visible change in accuracy. Calibrated INT4 is 0.4% faster than
+two-pass, in every run. Its total is 19 answers lower, but its runs overlap the stock runs, so this series does not
+show an accuracy cost. It agrees with `e2e-20261229-103726-06a727`.
+
+Failed attempt, kept: `e2e-20261231-064746-4aa9fd` passed its two-pass gate (`e2egate-20261231-070159-66ecff`) and has
+no record after it. The system upgraded the NVIDIA driver at 06:48, during that run, and the gate records show a
+driver/library mismatch. That this ended the series is likely and was not confirmed. Check `systemctl list-timers
+'apt-daily*'` before a long run.
