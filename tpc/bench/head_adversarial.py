@@ -39,8 +39,12 @@ def ref_tokens(x, w32, ar):
     return torch.where(r == r.amax(1, keepdim=True), ar, len(ar)).amin(1)
 
 
+EVERY_ROW = True                  # --sampled sets it to False: unpruned on some batches only, as the suite ran before 2026-12-30
+
+
 def attack(st, name, head, w32, ar, xs, sizes, every):
-    """Runs xs through the head in batches. `every`: also run unpruned on every n-th batch, besides each cuBLAS difference."""
+    """Runs xs through the head in batches, pruned and unpruned. With --sampled the unpruned run is made on every `every`-th
+    batch and on each batch with a cuBLAS difference only."""
     t = st.setdefault(name, {"rows": 0, "unpruned_rows": 0, "prune_errors": 0, "differs_from_cublas": 0, "invalid_ids": 0, "examples": []})
     n, i, b = len(ar), 0, 0
     while i < len(xs):
@@ -48,7 +52,7 @@ def attack(st, name, head, w32, ar, xs, sizes, every):
         got = head(x).long().clone()
         nd = int((got != ref_tokens(x, w32, ar)).sum())
         t["invalid_ids"] += int(((got < 0) | (got >= n)).sum())
-        if nd or b % every == 0:
+        if EVERY_ROW or nd or b % every == 0:
             full = head(x, prune=False).long().clone()
             wrong = (full != got).nonzero()[:, 0].tolist()
             t["prune_errors"] += len(wrong)
@@ -108,6 +112,49 @@ def non_finite(st, head, w32, ar, h):
             t["batches"] += 1
             t["invalid_ids"] += int(((got < 0) | (got >= n)).sum())
             t["other_rows_wrong"] += int((got[keep] != head(h[bi * 64: bi * 64 + m], prune=False).long()[keep]).sum())
+    return t
+
+
+def scaled_together(st, mod, gen):
+    """
+    Weights and queries at scales from 2^-120 to 2^99, with rows of another scale in the same tile, a zero row, a query along one
+    row and values past the FP16 range of the first pass. Every row is run unpruned. A head whose largest row norm is below W_MIN
+    must be refused; a row outside X_LO..X_HI must take the full scan (module docstring of tpc/head/kernel.py).
+    """
+    t = st.setdefault("weights and queries scaled together", {"heads": 0, "heads_refused": 0, "refused_in_range": 0, "rows": 0, "prune_errors": 0,
+                                                              "differs_from_cublas": 0, "invalid_ids": 0, "full_scans": 0, "outside_not_scanned": 0})
+    n, k = 1024, 256
+    ar = torch.arange(n, device="cuda")
+    for we in range(-120, 16, 4):
+        w = torch.randn(n, k, device="cuda", generator=gen) * 2.0**we
+        w[::7] *= 2.0**-20
+        w[5] = 0
+        w = w.to(BF)
+        try:
+            head = mod.TwoPassHead(w, max_m=16)
+        except ValueError:
+            t["heads_refused"] += 1
+            t["refused_in_range"] += int(float(w.double().square().sum(1).sqrt().max()) >= 2 * mod.W_MIN)
+            continue
+        t["heads"] += 1
+        w32 = w.float()
+        for xe in range(-60, 100, 8):
+            x = torch.randn(16, k, device="cuda", generator=gen) * 2.0**xe
+            x[3] = w32[40] * 2.0**(xe - we)
+            x[4, :8] *= 2.0**12
+            x = x.to(BF)
+            got = head(x).long().clone()
+            scanned = head.cnt[:16].sum(1) == head.subs
+            full = head(x, prune=False).long().clone()
+            norm2 = x.double().square().sum(1)
+            outside = (norm2 < mod.X_LO / 2) | (norm2 > mod.X_HI * 2)                # the kernel sums in FP32: leave the edges alone
+            t["rows"] += 16
+            t["prune_errors"] += int((got != full).sum())
+            t["invalid_ids"] += int(((got < 0) | (got >= n)).sum())
+            t["full_scans"] += int(scanned.sum())
+            t["outside_not_scanned"] += int((outside & ~scanned).sum())
+            ok = torch.isfinite(x.float() @ w32.t()).all(1)
+            t["differs_from_cublas"] += int((got[ok] != ref_tokens(x[ok], w32, ar)).sum())
     return t
 
 
@@ -307,10 +354,13 @@ def main() -> None:
     p.add_argument("--impl", default="tpc.head.kernel", help="module with TwoPassHead, unpack, SUB and GROUP; this repository has one")
     p.add_argument("--out", default=str(RESULTS / "head_adversarial.jsonl"), help="the record file")
     p.add_argument("--skip-mutants", action="store_true")
+    p.add_argument("--sampled", action="store_true", help="run unpruned on some batches only (faster; not the release suite)")
     p.add_argument("--exps", default="-100,-40,-24,-20,-17,-14,-8,4,7,8,9,10,12,16,24,60,100", help="powers of two to scale real states by")
     a = p.parse_args()
     from tpc.bench.states import load_states
 
+    global EVERY_ROW
+    EVERY_ROW = not a.sampled
     mod = importlib.import_module(a.impl)
     st, t0 = {}, time.time()
     with gpu_lock(), torch.inference_mode():
@@ -370,6 +420,8 @@ def main() -> None:
         del iso, w_iso, w_iso32
         torch.cuda.empty_cache()
         synthetic(st, mod, gen)
+        if hasattr(mod, "W_MIN"):
+            scaled_together(st, mod, gen)
         seed_floor(st, mod, gen, not a.skip_mutants)
 
     fams = {k_: v for k_, v in st.items() if isinstance(v, dict) and "prune_errors" in v}
@@ -382,11 +434,14 @@ def main() -> None:
     for name, v in st.items():
         print(f"  {name}: {json.dumps({a_: b_ for a_, b_ in v.items() if a_ != 'examples'})}")
     screen_ok = all(v[c] < 1 for k_, v in st.items() if k_.startswith("bound,") for c in ARITHMETIC)
+    domain = st.get("weights and queries scaled together", {})
     ok = not errors and not invalid and not viol and screen_ok and not st["non-finite rows"]["other_rows_wrong"] and not st["synthetic heads"]["tie_wrong"] \
-        and all(st["repeatable"].values())
+        and all(st["repeatable"].values()) and not survived and not domain.get("outside_not_scanned") and not domain.get("refused_in_range") \
+        and (a.sampled or unpruned == rows)                             # a mutant that survives, or a row not run unpruned, is not a pass
     summary = {"impl": a.impl, "exps": a.exps, "rows": rows, "rows_also_run_unpruned": unpruned, "prune_errors": errors, "invalid_ids": invalid,
                "certificate_violations": viol, "differs_from_cublas": sum(v["differs_from_cublas"] for v in fams.values()),
-               "screen_rounding_within_allowance": screen_ok, "mutants_survived": survived, "seconds": round(time.time() - t0, 1), "gate": "PASS" if ok else "FAIL"}
+               "screen_rounding_within_allowance": screen_ok, "mutants_survived": survived,
+               "every_row_unpruned": not a.sampled, "seconds": round(time.time() - t0, 1), "gate": "PASS" if ok else "FAIL"}
     print(json.dumps(summary))
     print("GATE", summary["gate"])
     append(a.out, {"run_id": run_id("headadv"), "kind": "head_adversarial", "states": src, **summary, **environment(), "parts": st})
