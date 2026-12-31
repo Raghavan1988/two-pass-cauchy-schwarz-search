@@ -16,17 +16,19 @@ from __future__ import annotations
 
 import torch
 
-from tpc.arith import Arith
+from tpc.arith import Arith, ieee
 from tpc.quantize import UP, Proxy
 
 SCREEN_UNIT = 2.0**-24
 
 
+@ieee
 def outward(lo: torch.Tensor, hi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     inf = torch.full_like(hi, float("inf"))
     return torch.nextafter(lo, -inf), torch.nextafter(hi, inf)
 
 
+@ieee
 def group_norms(x: torch.Tensor, bound_group: int) -> tuple[torch.Tensor, torch.Tensor]:
     """||x_g|| per bound group [.., G] and ||x|| [..], in FP64, rounded up. x is FP32-representable, so its squares are exact."""
     x64 = x.double()
@@ -34,6 +36,7 @@ def group_norms(x: torch.Tensor, bound_group: int) -> tuple[torch.Tensor, torch.
     return g.sqrt() * UP, g.sum(-1).sqrt() * UP
 
 
+@ieee
 def linear_intervals(x: torch.Tensor, proxy: Proxy, hat: torch.Tensor, arith: Arith):
     """
     x [M, K], hat = proxy.dequant(). Returns (lo, hi, guess, ok):

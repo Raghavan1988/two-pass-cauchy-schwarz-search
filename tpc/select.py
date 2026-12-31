@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tpc.arith import rank
+from tpc.arith import ieee, rank
 
 
 @dataclass
@@ -66,6 +66,7 @@ def _scan(out: Selection, m, ids, kk, nv, native, n, fallback, ordered=True):
     out.n_exact[m], out.fallback[m] = nv, fallback
 
 
+@ieee
 def reference(native, m_rows: int, n: int, k: int, valid=None, device=None) -> torch.Tensor:
     """Top-k of the full native scan: what every strategy must reproduce."""
     out = Selection.empty(m_rows, k, device)
@@ -77,6 +78,7 @@ def reference(native, m_rows: int, n: int, k: int, valid=None, device=None) -> t
     return out.ids
 
 
+@ieee
 def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tighten=None, valid=None, ok=None) -> Selection:
     """
     `extra` [M, s]: more seed ids per row (-1 = none), for example a draft token in speculative decoding.
@@ -100,9 +102,13 @@ def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tigh
         seeds = pool[g[pool].nan_to_num(nan=float("-inf"), posinf=float("inf"), neginf=float("-inf")).topk(kk).indices]      # leaders among the valid ids only
         if extra is not None:
             e = extra[m][extra[m] >= 0]
+            if bool((e >= n).any()):
+                raise ValueError(f"extra seed id {int(e.max())} is outside the {n} candidates (use -1 for none)")
             e = (e if ids is None else e[torch.isin(e, ids)]).unique()
             seeds = e if not leaders and len(e) >= kk else torch.cat([seeds, e]).unique()
-        floor = native(m, seeds).topk(kk).values[-1]
+        seeds = seeds.unique()                                        # ascending, each id once
+        seed_score = native(m, seeds)
+        floor = seed_score.topk(kk).values[-1]
         alive = ~(h < floor) & on                                     # NaN compares false: out only on a true hi < floor
         alive[seeds] = True
         if tighten is not None:
@@ -113,16 +119,24 @@ def seeded(lo, hi, guess, native, k: int, extra=None, leaders: bool = True, tigh
                 alive[cand[tighten(m, cand)[1] < floor]] = False
             alive[seeds] = True
         cand = alive.nonzero()[:, 0]                                  # ascending ids, as rank() needs
-        out.ids[m, :kk] = cand[rank(native(m, cand), kk)]
-        out.n_exact[m], out.n_reject[m] = len(cand), nv - len(cand)
+        is_seed = torch.isin(cand, seeds)                             # the seeds have their native score already: one read each
+        score = torch.empty(len(cand), dtype=seed_score.dtype, device=dev)
+        score[is_seed] = seed_score
+        if not bool(is_seed.all()):
+            score[~is_seed] = native(m, cand[~is_seed])
+        out.ids[m, :kk] = cand[rank(score, kk)]
+        out.n_exact[m], out.n_reject[m] = len(cand), nv - len(cand)   # n_exact: native scores computed, each candidate once
     return out
 
 
+@ieee
 def interval(lo, hi, native, k: int, batch: int | None = None, tighten=None, valid=None, ok=None, ordered: bool = False) -> Selection:
     """
     ordered=False returns the winning set, ids ascending: certified winners need no native score.
     ordered=True returns best first, which costs a native score for every certified winner too (counted in n_exact).
     """
+    if batch is not None and batch < 1:
+        raise ValueError(f"batch = {batch}: the number of native scores per round must be at least 1 (None for no limit)")
     n, dev = lo.shape[1], lo.device
     out = Selection.empty(len(lo), k, dev)
     for m, ids, kk, nv, certified in _rows(lo, hi, k, valid, ok):

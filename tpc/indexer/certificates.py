@@ -30,6 +30,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from tpc.arith import ieee
+
 from tpc.bounds import SCREEN_UNIT, group_norms, outward
 from tpc.indexer.reference import native_error
 from tpc.quantize import UP, Proxy
@@ -62,6 +64,7 @@ class Screen:
         g = (self.w[..., None] * self.a.clamp_min(0)).sum(1)
         return g if self.gain is None else g * self.gain
 
+    @ieee
     def gram(self) -> torch.Tensor:
         """[M, G, H, H]: inner products of the weighted heads within each bound group."""
         if self._gram is None:
@@ -71,6 +74,7 @@ class Screen:
         return self._gram
 
 
+@ieee
 def screen(q: torch.Tensor, w: torch.Tensor, proxy: Proxy, hat: torch.Tensor, gain: torch.Tensor | None = None) -> Screen:
     """q [M, H, d] and w [M, H] FP32-representable; hat = proxy.dequant()."""
     if q.is_cuda and torch.backends.cuda.matmul.allow_tf32:
@@ -87,6 +91,7 @@ def screen(q: torch.Tensor, w: torch.Tensor, proxy: Proxy, hat: torch.Tensor, ga
     return Screen(a, rho, eps, w.double(), q.double(), qg, radius, slack, None if gain is None else gain.double(), proxy.bound_group)
 
 
+@ieee
 def independent(s: Screen) -> tuple[torch.Tensor, torch.Tensor]:
     lo_d, hi_d = (s.a - s.rho).clamp_min(0), (s.a + s.rho).clamp_min(0)
     wp, wn = s.w.clamp_min(0)[..., None], s.w.clamp_max(0)[..., None]
@@ -98,6 +103,7 @@ def subsets(h: int, device) -> torch.Tensor:
     return ((torch.arange(1 << h, device=device)[:, None] >> torch.arange(h, device=device)[None, :]) & 1).double()
 
 
+@ieee
 def joint_subsets(s: Screen) -> tuple[torch.Tensor, torch.Tensor]:
     h = s.a.shape[1]
     if h > MAX_SUBSET_HEADS or bool((s.w < 0).any()):
@@ -111,6 +117,7 @@ def joint_subsets(s: Screen) -> tuple[torch.Tensor, torch.Tensor]:
     return (a_s - rho_s).amax(1), (a_s + rho_s).amax(1)
 
 
+@ieee
 def joint_active(s: Screen) -> tuple[torch.Tensor, torch.Tensor]:
     act, unc = s.a >= s.rho, s.a.abs() < s.rho
     on = act.double()
@@ -127,6 +134,7 @@ def joint_active(s: Screen) -> tuple[torch.Tensor, torch.Tensor]:
     return base - joint - (unc * (wp * r + wn * grow)).sum(1), base + joint + (unc * (wp * grow + wn * r)).sum(1)
 
 
+@ieee
 def finish(s: Screen, lo: torch.Tensor, hi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Add the rounding allowances and the gain. lo <= native score <= hi, before rounding to FP32."""
     mag = (s.w.abs()[..., None] * (s.a.abs() + s.rho)).sum(1)

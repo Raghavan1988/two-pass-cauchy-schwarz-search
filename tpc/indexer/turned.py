@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import torch
 
+from tpc.arith import ieee, version
+
 from tpc.bounds import SCREEN_UNIT, group_norms
 from tpc.indexer import certificates as cert
 from tpc.indexer.reference import ARITH, native_error
@@ -47,6 +49,7 @@ from tpc.rotated import RotatedIndex, plan_bits, principal_axes
 AXES = ("identity", "sorted", "queries", "keys", "product")
 
 
+@ieee
 def fit_axes(kind: str, q_fit: torch.Tensor, keys: torch.Tensor, group: int) -> torch.Tensor | None:
     """
     V [d, d] in FP64 from fit queries [F, H, d] and fit keys [N, d]; None for the identity.
@@ -74,16 +77,19 @@ def fit_axes(kind: str, q_fit: torch.Tensor, keys: torch.Tensor, group: int) -> 
     return torch.linalg.eigh(sq / sq.trace() + sk / sk.trace())[1].flip(1)
 
 
+@ieee
 def plan(q_fit: torch.Tensor, keys: torch.Tensor, v: torch.Tensor | None, group: int, average: float, floor: int = 0) -> list[int]:
     """Bits per group, by the mean length of the fit queries in the group times the RMS of the fit keys in it (tpc/rotated.py)."""
     return plan_bits(q_fit.reshape(-1, q_fit.shape[-1]), keys, v, group, average, floor)
 
 
 class TurnedIndexerIndex(IndexerIndex):
+    @ieee
     def __init__(self, keys: torch.Tensor, v: torch.Tensor | None = None, bits: int | list[int] = 4, group: int = 16):
         """keys [N, d]: the values the native key cache holds (FP32-representable). v: any finite d x d matrix, or None."""
         # no super().__init__(): the parent would build the plain low-bit copy of the keys, which the turned copy replaces
         self.keys, self.gain = keys, None
+        self._seen = (version(keys), None)
         self.n, self.d = keys.shape
         self.rot = RotatedIndex(keys, v, bits, group, arith=ARITH)
         self.group, self.bits = group, self.rot.bits
@@ -97,9 +103,11 @@ class TurnedIndexerIndex(IndexerIndex):
         self.hnorm, self.unorm = self.rot.hnorm.double(), self.rot.unorm.double()
         self.wnorm, self.resid = self.rot.wnorm.double(), self.rot.resid.double()
 
+    @ieee
     def screen(self, q: torch.Tensor, w: torch.Tensor) -> cert.Screen:
         if q.is_cuda and torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError("the screen needs IEEE FP32: set torch.backends.cuda.matmul.allow_tf32 = False")
+        self.fresh()
         m, h, d = q.shape
         zt, dz = self.rot.turned(q.reshape(m * h, d))                 # z~ in FP32 and a bound on ||V^T q - z~||, per head
         a = (zt @ self.rot.hat.t()).reshape(m, h, -1).double()

@@ -23,6 +23,8 @@ from dataclasses import dataclass
 
 import torch
 
+from tpc.arith import ieee
+
 from tpc.linear import LinearIndex
 from tpc.select import Selection
 
@@ -43,6 +45,7 @@ def accepted_prefix(target: torch.Tensor, draft: torch.Tensor) -> Verification:
     return Verification(target, accept, int(wrong[0]) if len(wrong) else len(proposed))
 
 
+@ieee
 def verify(index: LinearIndex, x: torch.Tensor, draft: torch.Tensor, leaders: bool = True) -> Verification:
     """x [M, K]: the target's hidden states of one verification step, in order. Exact for every row, right or wrong draft."""
     sel = index.search(x, 1, method="seeded", extra=draft[:, None], leaders=leaders)

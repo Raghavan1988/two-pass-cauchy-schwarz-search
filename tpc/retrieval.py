@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import torch
 
+from tpc.arith import ieee
+
 from tpc.linear import LinearIndex
 
 
+@ieee
 def build(corpus: torch.Tensor, bits: int = 4, group: int = 64, bound_group: int | None = None) -> LinearIndex:
     return LinearIndex(corpus, bits=bits, group=group, bound_group=bound_group)
 

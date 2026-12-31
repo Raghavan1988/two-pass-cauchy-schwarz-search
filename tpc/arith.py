@@ -14,12 +14,44 @@ must reproduce the reference bit for bit.
 """
 from __future__ import annotations
 
+import functools
+
 import math
 from dataclasses import dataclass
 
 import torch
 
 SHORT = (torch.bfloat16, torch.float16)
+
+
+def version(t: torch.Tensor | None):
+    """The in-place edit counter of a tensor (None where torch keeps none: no tensor, or an inference tensor)."""
+    try:
+        return None if t is None else t._version
+    except RuntimeError:
+        return None
+
+
+def unchanged(t: torch.Tensor | None, seen, what: str) -> None:
+    """An index keeps the caller's native values next to a low-bit copy made once. If the values were edited in place since,
+    the copy and its error norms describe other numbers and no bound holds: refuse instead of searching."""
+    if seen is not None and version(t) != seen:
+        raise RuntimeError(f"{what} changed in place after the index was built: its low-bit copy is stale. Build a new index")
+
+
+def ieee(fn):
+    """
+    Runs fn with autocast off, on the CPU and on CUDA. Every bound in this package is derived for IEEE FP32 and FP64 arithmetic.
+    Inside `torch.autocast` a matrix product of FP32 tensors runs in BF16 or FP16 and returns a value that is off by up to 2^-9 of
+    itself, while the bound allows for an FP32 rounding: the interval then misses the native score and the search can drop the
+    winner. The decorator is on every function that builds a low-bit copy, a bound or a native score, so a caller's autocast
+    region cannot reach that arithmetic.
+    """
+    @functools.wraps(fn)
+    def run(*args, **kw):
+        with torch.autocast("cpu", enabled=False), torch.autocast("cuda", enabled=False):
+            return fn(*args, **kw)
+    return run
 
 
 @dataclass(frozen=True)
@@ -67,6 +99,7 @@ class Arith:
         return (math.ceil(math.log2(max(k, 2))) + 1) * self.unit
 
 
+@ieee
 def tree_sum(v: torch.Tensor) -> torch.Tensor:
     """Sum over the last axis in a fixed pairwise tree. Padding with zeros is exact."""
     n = v.shape[-1]
@@ -78,6 +111,7 @@ def tree_sum(v: torch.Tensor) -> torch.Tensor:
     return v[..., 0]
 
 
+@ieee
 def native_dot(x: torch.Tensor, w: torch.Tensor, arith: Arith, budget: int = 1 << 25) -> torch.Tensor:
     """x [M, K], w [R, K] -> [M, R] in `acc`, before rounding. `budget` caps the elements held at once."""
     if not (arith.accepts(x.dtype) and arith.accepts(w.dtype)):
@@ -100,6 +134,7 @@ def rank(r: torch.Tensor, k: int) -> torch.Tensor:
     return torch.sort(r, descending=True, stable=True).indices[:k]
 
 
+@ieee
 def round_up32(v: torch.Tensor) -> torch.Tensor:
     """FP64 -> FP32, never below the input. Stored norms must not understate an error."""
     r = v.float()

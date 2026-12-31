@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tpc.arith import round_up32
+from tpc.arith import ieee, round_up32
 
 CLIPS = (1.0, 0.9, 0.8, 0.7, 0.6)
 UP = 1 + 2.0**-40                 # covers the FP64 rounding of a norm of up to a few thousand terms
@@ -35,6 +35,7 @@ class Proxy:
     group: int
     bound_group: int
 
+    @ieee
     def dequant(self) -> torch.Tensor:
         """w_hat in FP32. Exact: an 11-bit scale times a code of at most 7 bits."""
         n, k = self.codes.shape
@@ -47,6 +48,7 @@ class Proxy:
         return n * k * self.bits // 8 + self.scale.numel() * 2 + self.radius.numel() + 2 * n
 
 
+@ieee
 def quantize(w: torch.Tensor, bits: int = 4, group: int = 128, bound_group: int | None = None, rows: int = 16384) -> Proxy:
     """w [N, K] -> its low-bit copy: `bits`-bit codes, one FP16 scale per `group` values, one error radius per `bound_group`
     values (default: the group). `rows` rows are converted at a time."""

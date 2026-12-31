@@ -40,7 +40,7 @@ from __future__ import annotations
 import torch
 
 from tpc import select
-from tpc.arith import Arith, native_dot, round_up32
+from tpc.arith import Arith, ieee, native_dot, round_up32, unchanged, version
 from tpc.bounds import SCREEN_UNIT, group_norms, outward
 from tpc.quantize import UP, quantize
 
@@ -49,6 +49,7 @@ U64 = 2.0**-53
 MAX_K = 4096                                                        # 1.01 K u64 and the (1 + 2^-40) allowances below are sized for this
 
 
+@ieee
 def principal_axes(fit: torch.Tensor, block: int | None = None) -> torch.Tensor:
     """K x K in FP64; column j is the j-th new axis. Not centred: the bound depends on the length of x, not on its spread."""
     f = fit.double()
@@ -85,6 +86,7 @@ def allocate(weight: list[float], total: int, levels: tuple[int, ...] = LEVELS) 
         level[best] += 1
 
 
+@ieee
 def plan_bits(fit: torch.Tensor, w: torch.Tensor, v: torch.Tensor | None, group: int, average: float, floor: int = 0,
               sample: int = 16384) -> list[int]:
     """
@@ -100,9 +102,10 @@ def plan_bits(fit: torch.Tensor, w: torch.Tensor, v: torch.Tensor | None, group:
 
 
 class RotatedIndex:
+    @ieee
     def __init__(self, w: torch.Tensor, v: torch.Tensor | None = None, bits: int | list[int] = 4, group: int = 64, arith: Arith | None = None,
                  rows: int = 16384):
-        self.w = w
+        self.w, self._seen = w, version(w)                            # kept, not copied: see tpc.arith.unchanged
         self.n, self.k = n, k = w.shape
         self.arith = arith or Arith.for_dtype(w.dtype)
         if k % group or k > MAX_K:
@@ -158,13 +161,17 @@ class RotatedIndex:
         """Read once per batch, not once per row."""
         return self.k * self.k * 8
 
+    @ieee
     def native(self, x: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
         """Native scores [M, C] in the original axes, rounded and ready to compare: the same scorer as tpc/linear.py."""
+        unchanged(self.w, self._seen, "the weights")
         return self.arith.round(native_dot(x, self.w if ids is None else self.w[ids], self.arith))
 
+    @ieee
     def reference(self, x: torch.Tensor, k: int = 1) -> torch.Tensor:
         return select.reference(lambda m, ids: self.native(x[m:m + 1], ids)[0], len(x), self.n, k, device=self.w.device)
 
+    @ieee
     def turned(self, x: torch.Tensor):
         """z~ [M, K] in FP32, the query the screen uses, and an upper bound [M] on ||V^T x - z~||."""
         x64 = x.double()
@@ -173,12 +180,14 @@ class RotatedIndex:
         dz = (1.01 * self.k * U64 * (1 + 2.0**-40)) * (x64.abs() @ self.absv) + 2.0**-24 * (1 + 2.0**-22) * zt.double().abs() + 2.0**-149
         return zt, dz.square().sum(-1).sqrt() * UP
 
+    @ieee
     def intervals(self, x: torch.Tensor):
         """(lo, hi, guess, ok) in FP64, before rounding to `out`: lo <= native <= hi for every certified row and candidate."""
         if x.is_cuda and torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError("the screen needs IEEE FP32: set torch.backends.cuda.matmul.allow_tf32 = False")
         if not self.arith.accepts(x.dtype):
             raise ValueError(f"queries in {x.dtype} do not fit the native arithmetic {self.arith}")
+        unchanged(self.w, self._seen, "the weights")
         k = self.k
         zt, dz = self.turned(x)
         a = (zt @ self.hat.t()).double()
@@ -191,10 +200,12 @@ class RotatedIndex:
         ok = torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1) & (xn * self.wnorm.max().double() < self.arith.huge)
         return lo, hi, a, ok
 
+    @ieee
     def bounds(self, x: torch.Tensor):
         lo, hi, guess, ok = self.intervals(x)
         return self.arith.round(lo), self.arith.round(hi), guess, ok
 
+    @ieee
     def search(self, x: torch.Tensor, k: int = 1, method: str = "seeded", batch: int | None = None, ordered: bool = True) -> select.Selection:
         lo, hi, guess, ok = self.bounds(x)
         native = lambda m, ids: self.native(x[m:m + 1], ids)[0]                                   # noqa: E731
@@ -204,6 +215,7 @@ class RotatedIndex:
             return select.interval(lo, hi, native, k, batch=batch, ok=ok, ordered=ordered)
         raise ValueError(f"unknown method {method!r}: use 'seeded' or 'interval'")
 
+    @ieee
     def alive(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
         For work studies of top-1: (mask [M, N] of the rows the seeded rule would score natively, certified [M]). The floor is

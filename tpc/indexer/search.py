@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import torch
 
+from tpc.arith import ieee, unchanged, version
+
 from tpc import select
 from tpc.indexer import certificates as cert
 from tpc.indexer.reference import ARITH, KEY_BYTES, Preset, native_keys, native_scores
@@ -31,28 +33,41 @@ def as_set(ids: torch.Tensor) -> torch.Tensor:
 
 
 class IndexerIndex:
+    @ieee
     def __init__(self, keys: torch.Tensor, gain: torch.Tensor | None = None, bits: int = 4, group: int = 32, bound_group: int | None = None):
         """keys [N, d]: the values the native key cache holds (FP32-representable). gain [N] >= 0 or None."""
+        if gain is not None and not bool((gain >= 0).all()):          # also catches NaN: the bounds multiply interval ends by it
+            raise ValueError("gain must be >= 0 for every key (the bounds of tpc/indexer/certificates.py assume it)")
         self.keys, self.gain = keys, gain
+        self._seen = (version(keys), version(gain))
         self.n, self.d = keys.shape
         self.proxy = quantize(keys, bits, group, bound_group)
         self.hat = self.proxy.dequant()
+
+    def fresh(self) -> None:
+        unchanged(self.keys, self._seen[0], "the keys")
+        unchanged(self.gain, self._seen[1], "the gains")
 
     @classmethod
     def from_raw(cls, raw: torch.Tensor, preset: Preset, **kw) -> "IndexerIndex":
         return cls(*native_keys(raw, preset.key_format), **kw)
 
+    @ieee
     def native(self, q, w, ids=None) -> torch.Tensor:
         """Native scores [M, C] of the given keys (all keys when ids is None)."""
+        self.fresh()
         gain = self.gain if self.gain is None or ids is None else self.gain[ids]
         return native_scores(q, w, self.keys if ids is None else self.keys[ids], gain)
 
+    @ieee
     def reference(self, q, w, k: int, valid=None) -> torch.Tensor:
         """The full native scan: ids [M, k], best first, -1 padded."""
         return select.reference(lambda m, ids: self.native(q[m:m + 1], w[m:m + 1], ids)[0], len(q), self.n, k, valid=valid, device=self.keys.device)
 
+    @ieee
     def screen(self, q, w) -> cert.Screen:
         """The first pass and what the certificates need from it. A subclass with another first pass overrides this."""
+        self.fresh()
         return cert.screen(q, w, self.proxy, self.hat, self.gain)
 
     @property
@@ -62,6 +77,7 @@ class IndexerIndex:
 
     extra_bytes = 0                                                   # first-pass bytes read once per query, not once per key
 
+    @ieee
     def bounds(self, q, w, bound: str = "joint"):
         """(lo, hi, ok) for every key, rounded like a native score."""
         s = self.screen(q, w)
@@ -74,6 +90,7 @@ class IndexerIndex:
         lo, hi = ARITH.round(lo), ARITH.round(hi)                     # the rounding to FP32 can overflow: check after it
         return lo, hi, torch.isfinite(lo).all(1) & torch.isfinite(hi).all(1)
 
+    @ieee
     def search(self, q, w, k: int, method: str = "interval", bound: str = "joint", joint_on: str = "all", batch: int | None = None,
                valid=None, ordered: bool = False, rows: int = 4) -> select.Selection:
         """q [M, H, d], w [M, H]. `rows` query rows are screened at a time to bound memory."""

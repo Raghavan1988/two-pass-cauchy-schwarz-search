@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tpc.arith import Arith, tree_sum
+from tpc.arith import Arith, ieee, tree_sum
 
 ARITH = Arith(torch.float64, torch.float32)
 
@@ -57,6 +57,7 @@ PRESETS = {p.name: p for p in (QSA, QSA_BF16, DSA)}
 KEY_BYTES = {"bf16": 2.0, "fp8": 1.0, "fp8_scaled": 1.0}        # per dimension, as the native cache stores them
 
 
+@ieee
 def native_keys(raw: torch.Tensor, key_format: str) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Raw keys -> (the values the native cache holds, in FP32; per-key gain or None)."""
     if key_format == "bf16":
@@ -83,6 +84,7 @@ def native_error(dim: int, heads: int) -> float:
     return (math.ceil(math.log2(max(dim, 2))) + math.ceil(math.log2(max(heads, 2))) + 6) * ARITH.unit
 
 
+@ieee
 def native_scores(q: torch.Tensor, w: torch.Tensor, keys: torch.Tensor, gain: torch.Tensor | None = None, budget: int = 1 << 24) -> torch.Tensor:
     """q [M, H, d], w [M, H], keys [C, d], all FP32-representable -> native scores [M, C] in FP32."""
     m, h, d = q.shape
