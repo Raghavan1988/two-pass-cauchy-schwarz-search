@@ -215,6 +215,9 @@ def register() -> None:
                             "kernel_verify_rows": 0 if verify and mode == "two-pass" else None,
                             "kernel_verify_mismatches": 0 if verify and mode == "two-pass" else None,
                             "draft_kernel_mismatches": None,
+                            # per step with draft tokens and per request in it: draft tokens accepted (the target's own token
+                            # comes on top), so accepted / request_steps is the mean number of draft tokens kept per verification
+                            "spec_request_steps": 0, "spec_accepted_drafts": 0,
                             "weights_fingerprint": fingerprint(w.data) if verify else None}
         sp = self.speculator
         if isinstance(sp, DraftModelSpeculator) and draft_too:
@@ -232,6 +235,7 @@ def register() -> None:
         self._head_cases = []
         self._head_bad = torch.zeros((), dtype=torch.int64, device=w.device)
         self._head_kbad, self._kernel_cases = torch.zeros((), dtype=torch.int64, device=w.device), []
+        self._spec_acc = torch.zeros((), dtype=torch.int64, device=w.device)       # summed on the GPU: no host synchronisation per step
         if target_off:
             if not self._head_stats["draft_head"]:
                 raise RuntimeError("TPC_HEAD=two-pass-draft needs a draft model (--speculative-config with method draft_model)")
@@ -244,6 +248,8 @@ def register() -> None:
     def flush(self, force: bool = False):
         st = self._head_stats
         sp = getattr(self, "speculator", None)
+        if st["spec_steps"] and (force or verify or (st["two_pass_steps"] + st["fallback_steps"]) % EVERY == 0):
+            st["spec_accepted_drafts"] = int(self._spec_acc)
         if verify and getattr(sp, "_tpc_head", None) is not None:
             st["draft_verify_rows"], st["draft_verify_mismatches"] = int(sp._tpc_rows), int(sp._tpc_bad)
             if mode == "two-pass":
@@ -291,6 +297,8 @@ def register() -> None:
             num_sampled, num_rejected = counts(n)
             st["spec_steps"] += 1
             st["spec_rows"] += rows
+            st["spec_request_steps"] += int(input_batch.num_reqs)
+            self._spec_acc += (n - 1).sum()
         else:
             sampled = tokens.view(-1, 1)
             num_sampled, num_rejected = counts(input_batch.seq_lens.new_ones(input_batch.num_reqs))

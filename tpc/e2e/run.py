@@ -161,7 +161,7 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     window = {k: st[k] - (warm.get(k) or 0) if st.get(k) is not None else None
               for k in ("two_pass_steps", "two_pass_rows", "fallback_steps", "verify_rows", "verify_mismatches", "spec_steps", "spec_rows",
                         "spec_struct_mismatches", "draft_verify_rows", "draft_verify_mismatches", "kernel_verify_rows",
-                        "kernel_verify_mismatches", "draft_kernel_mismatches")}
+                        "kernel_verify_mismatches", "draft_kernel_mismatches", "spec_request_steps", "spec_accepted_drafts")}
     if window["fallback_steps"]:
         window["fallback_steps"] -= 1                                # the closing request itself
     period = decode_steps(steps, a.concurrency, (m0, m1))
@@ -192,6 +192,7 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
            "kernel_verify_rows": window["kernel_verify_rows"] if verify else None,
            "kernel_verify_mismatches": window["kernel_verify_mismatches"] if verify else None,
            "draft_kernel_mismatches": window["draft_kernel_mismatches"] if verify else None,
+           "spec_request_steps": window["spec_request_steps"], "spec_accepted_drafts": window["spec_accepted_drafts"],
            "weights_fingerprint": st.get("weights_fingerprint"), "step_window": "measured requests only",
            "series_gate": series_gate,                                # verdict of this series' gate when the timed run started (None: no gate)
            "scored": len(scored), "correct": sum(r["correct"] for r in scored), "no_answer": sum(r["answer"] is None for r in scored),
@@ -451,6 +452,9 @@ def report(series: str | None) -> None:
             if any(r.get("spec_steps") for r in sel) and all(r["head_rows"] >= r["output_tokens"] for r in sel):
                 # a draft model: rejected positions are scored too, so rows exceed tokens. Fewer rows than tokens falls through to the warning
                 used = f"{n_rows} head rows for {n_tokens} tokens (with a draft model rejected positions are scored too), {fell} steps fell back"
+                steps = sum(r.get("spec_request_steps") or 0 for r in sel)
+                if steps:
+                    used += f"; {sum(r.get('spec_accepted_drafts') or 0 for r in sel) / steps:.2f} draft tokens accepted per verification"
             else:
                 full = all(_complete(r, "head_rows") for r in sel)
                 used = f"{'every token' if full else 'NOT every token'} ({n_rows} head rows, {n_tokens} tokens), {fell} steps fell back"
