@@ -7,6 +7,7 @@ End-to-end latency and answer accuracy of vLLM 0.35.0 with different output head
                                                    the two-pass head on the target model only; the draft model keeps vLLM's
                                                    head. `two-pass` replaces both, so the pair separates the two effects
   two-pass-draft   the other half, TPC_HEAD=two-pass-draft: the two-pass head on the draft model only, vLLM's own head on the target
+  marlin-int4-draft  the approximate Marlin INT4 head on the draft model only: is an exact head needed where every token is checked anyway?
   marlin-int4   the same with TPC_HEAD=marlin-int4 comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest
                                                    4-bit copy of the head, through the same plugin shortcut. It may pick
                                                    another token, which is why its answers are scored
@@ -61,6 +62,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -72,12 +74,28 @@ from tpc.e2e import score
 
 OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
-HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
+HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4-draft": "marlin-int4-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
+DRAFT_ONLY = ("two-pass-draft", "marlin-int4-draft")                       # arms that change the draft model's head and leave the target's
 PINNED = ("two-pass", "two-pass-target")                                   # arms that promise the pinned native scorer's token: Check B gates them
 GATES = RESULTS / "e2e_replay.jsonl"
 METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p50", "TTFT p50"), ("step_ms_median", "decode step"),
            ("tokens_per_s", "tokens/s"))
+
+
+def revision(model: str | None) -> str | None:
+    """The commit of a Hugging Face model as the local cache holds it (refs/main). None for a local path or a cache laid out otherwise."""
+    if not model:
+        return None
+    hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
+    ref = hub / ("models--" + model.replace("/", "--")) / "refs" / "main"
+    return ref.read_text().strip() if ref.is_file() else None
+
+
+def draft_of(serve_args: str | None) -> str | None:
+    """The draft model named in --speculative-config, if the server was started with one."""
+    found = re.search(r'"model"\s*:\s*"([^"]+)"', serve_args or "")
+    return found.group(1) if found else None
 
 
 def decode_steps(path: Path, batch: int, window: tuple[float, float] | None = None) -> list[float]:
@@ -171,11 +189,12 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     why = [w for bad, w in ((len(good) != len(recs), f"{len(recs) - len(good)} requests failed"),
                             (not verify and bool(power.get("on_battery_samples")),          # a verify run is not timed: battery does not matter
                              f"on battery for {power.get('on_battery_samples')} of {power['monitor_samples']} samples: the timing is not evidence"),
-                            (bool(head) and arm != "two-pass-draft" and not window["two_pass_rows"], f"the {arm} server never used its head"),
-                            (arm == "two-pass-draft" and not st.get("draft_head"), "the two-pass-draft server has no two-pass head on its draft model")) if bad]
+                            (bool(head) and arm not in DRAFT_ONLY and not window["two_pass_rows"], f"the {arm} server never used its head"),
+                            (arm in DRAFT_ONLY and not st.get("draft_head"), f"the {arm} server has no head of its own on its draft model")) if bad]
     ttft, tpot = [r["ttft_ms"] for r in good], [r["tpot_ms"] for r in good if r["tpot_ms"] is not None]     # empty when every request failed
     rec = {"run_id": rid, "series": series, "kind": "e2e", "arm": arm, "head": st.get("head") or ("stock" if not head else arm), "verify": verify,
-           "round": rnd, "valid": not why, "why_invalid": why, "model": a.model, "requests": len(recs), "concurrency": a.concurrency, "mode": a.mode,
+           "round": rnd, "valid": not why, "why_invalid": why, "model": a.model, "model_revision": revision(a.model),
+           "draft_model": draft_of(a.serve_args), "draft_revision": revision(draft_of(a.serve_args)), "requests": len(recs), "concurrency": a.concurrency, "mode": a.mode,
            "max_tokens": a.max_tokens, "serve_args": a.serve_args, "max_model_len": a.max_model_len, "gpu_memory": a.gpu_memory, "trace": trace.name, "trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
            "startup_s": round(startup_s, 1), "wall_s": wall, "output_tokens": tokens, "tokens_per_s": tokens / wall, "clock_locked_mhz": a.clock,
            "kv_cache_tokens": int(kv.group(1).replace(",", "")) if kv else None,
@@ -445,8 +464,11 @@ def report(series: str | None) -> None:
         kv = sorted({r["kv_cache_tokens"] for r in sel if r.get("kv_cache_tokens")})
         if arm == "stock":
             used = ""
-        elif arm == "two-pass-draft":
+        elif arm in DRAFT_ONLY:
             used = "the draft model's head only; the target's tokens come from vLLM's own head"
+            steps = sum(r.get("spec_request_steps") or 0 for r in sel)
+            if steps:
+                used += f"; {sum(r.get('spec_accepted_drafts') or 0 for r in sel) / steps:.2f} draft tokens accepted per verification"
         elif all(r.get("head_rows") is not None for r in sel):
             n_rows, n_tokens, fell = sum(r["head_rows"] for r in sel), sum(r["output_tokens"] for r in sel), sum(r["fallback_steps"] or 0 for r in sel)
             if any(r.get("spec_steps") for r in sel) and all(r["head_rows"] >= r["output_tokens"] for r in sel):

@@ -9,6 +9,9 @@ nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
   TPC_HEAD=two-pass-target   the same, but a draft model (speculative decoding) keeps vLLM's own head: separates the two effects
   TPC_HEAD=two-pass-draft    the other half: only the draft model's head is the two-pass head, the target keeps vLLM's own. With
                              the two arms above it shows whether the two effects add up
+  TPC_HEAD=marlin-int4-draft comparison arm: the approximate Marlin INT4 head (round to nearest) on the draft model only, vLLM's
+                             own head on the target. A draft token is a proposal, so the output is the target's either way;
+                             what an approximate draft head can change is how many draft tokens are accepted
   TPC_HEAD=marlin-int4       comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest 4-bit copy of the head
                              (groups of 128, no calibration), then argmax. It may pick another token
   TPC_HEAD=marlin-int4-gptq  comparison arm, not exact: the same kernel and layout over a calibrated 4-bit copy (GPTQ on captured
@@ -55,7 +58,7 @@ REPO = Path(__file__).resolve().parents[3]
 VLLM = "0.35.0"                   # the plugin replaces four methods of two internal classes: checked against this version only
 MAX_M = 64                        # rows per step the head's buffers hold; a larger step takes vLLM's own path
 EVERY = 200                       # steps between writes of the stats file in a timed run
-MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "two-pass-draft": "two-pass", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
+MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "two-pass-draft": "two-pass", "marlin-int4-draft": "marlin-int4", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
 CASES = 64                        # differing tokens saved for offline replay; no more are added once this many are held
 
 
@@ -186,8 +189,8 @@ def register() -> None:
     stats_path = os.environ.get("TPC_HEAD_STATS")
     load_model, sample, replaced = GPUModelRunner.load_model, GPUModelRunner.sample, GPUModelRunner.on_target_weights_replaced
     sample_draft = DraftModelSpeculator.sample_draft
-    draft_too = asked != "two-pass-target" and mode in ("two-pass", "bf16")
-    target_off = asked == "two-pass-draft"                               # the target keeps vLLM's head; only the draft model's changes
+    target_off = asked in ("two-pass-draft", "marlin-int4-draft")       # the target keeps vLLM's head; only the draft model's changes
+    draft_too = asked != "two-pass-target" and (mode in ("two-pass", "bf16") or target_off)
 
     def build(w):
         head = TwoPassHead(w, max_m=MAX_M) if mode == "two-pass" else Baseline(mode, w)
@@ -238,8 +241,8 @@ def register() -> None:
         self._spec_acc = torch.zeros((), dtype=torch.int64, device=w.device)       # summed on the GPU: no host synchronisation per step
         if target_off:
             if not self._head_stats["draft_head"]:
-                raise RuntimeError("TPC_HEAD=two-pass-draft needs a draft model (--speculative-config with method draft_model)")
-            log.info("two-pass head on the draft model only: the target keeps vLLM's own head")
+                raise RuntimeError(f"TPC_HEAD={asked} needs a draft model (--speculative-config with method draft_model)")
+            log.info("%s head on the draft model only: the target keeps vLLM's own head", mode)
             return out
         log.info("%s head active: reads %.3f GB per step instead of %.3f GB%s", mode, self._head.bytes_read / 1e9, w.numel() * 2 / 1e9,
                  "" if mode == "two-pass" else " (COMPARISON ARM)")
@@ -248,7 +251,7 @@ def register() -> None:
     def flush(self, force: bool = False):
         st = self._head_stats
         sp = getattr(self, "speculator", None)
-        if st["spec_steps"] and (force or verify or (st["two_pass_steps"] + st["fallback_steps"]) % EVERY == 0):
+        if st.get("spec_steps") and (force or verify or (st["two_pass_steps"] + st["fallback_steps"]) % EVERY == 0):
             st["spec_accepted_drafts"] = int(self._spec_acc)
         if verify and getattr(sp, "_tpc_head", None) is not None:
             st["draft_verify_rows"], st["draft_verify_mismatches"] = int(sp._tpc_rows), int(sp._tpc_bad)
@@ -269,9 +272,14 @@ def register() -> None:
         st = self._head_stats
         if target_off:                                               # vLLM's own path; the counters are written as in a timed arm
             st["target_stock_steps"] += 1
+            out = sample(self, hidden_states, input_batch, grammar_output)
+            if input_batch.num_draft_tokens != 0:                    # accepted draft tokens, counted as on the two-pass path: the
+                st["spec_steps"] += 1                                # tokens a request got in this step, less the target's own
+                st["spec_request_steps"] += int(input_batch.num_reqs)
+                self._spec_acc += (out[1] - 1).clamp_min(0).sum()
             if verify or st["target_stock_steps"] % EVERY == 0 or not greedy(self, input_batch, grammar_output):
                 flush(self, force=True)
-            return sample(self, hidden_states, input_batch, grammar_output)
+            return out
         if not eligible(self, hidden_states, input_batch, grammar_output):
             st["fallback_steps"] += 1
             if verify:

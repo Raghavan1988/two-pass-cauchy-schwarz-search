@@ -50,6 +50,24 @@ def test_every_arm_maps_to_a_head_mode_the_plugin_knows():
     assert plugin.MODES[run.HEAD["two-pass"]] == "two-pass"
 
 
+def test_draft_only_arms_leave_the_target_head_alone_and_are_never_gated():
+    from tpc.e2e import run
+
+    assert set(run.DRAFT_ONLY) == {"two-pass-draft", "marlin-int4-draft"} and not set(run.DRAFT_ONLY) & set(run.PINNED)
+    assert run.draft_of('--speculative-config {"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}') == "Qwen/Qwen3-0.6B"
+    assert run.draft_of(None) is None and run.revision(None) is None and run.revision("no/such-model-here") is None
+
+
+def test_model_revision_is_read_from_the_local_cache(tmp_path, monkeypatch):
+    from tpc.e2e import run
+
+    ref = tmp_path / "hub" / "models--a--b" / "refs"
+    ref.mkdir(parents=True)
+    (ref / "main").write_text("0123abc\n")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    assert run.revision("a/b") == "0123abc"
+
+
 def test_server_environment_sets_the_head_mode():
     assert "TPC_HEAD" not in server.environment(None)
     assert server.environment(True)["TPC_HEAD"] == "1"
