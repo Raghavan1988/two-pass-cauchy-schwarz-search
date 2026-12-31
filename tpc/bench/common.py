@@ -274,6 +274,22 @@ def each_call(fn, n_inputs: int, iters: int) -> list[float]:
     return out
 
 
+def each_input(fn, xs: list, iters: int) -> list[float]:
+    """
+    fn timed on every input alone: one CUDA graph over a fixed buffer, each input copied into it before its replay, and only the
+    replay timed (CUDA events). Microseconds per call, len(xs) * iters values. One graph, because a graph per input keeps its own
+    outputs: 1,024 graphs of a scan over 1,048,576 rows do not fit a 16 GB GPU.
+    """
+    buf = xs[0].clone()
+    g = graph_of(lambda _: fn(buf), 1)
+    out = []
+    for _ in range(iters):
+        for x in xs:
+            buf.copy_(x)
+            out += replay_us(g, 1, 1)
+    return out
+
+
 SAMPLING = "every query once per pass, shuffled; the last batch is filled from the start of the same order"
 
 

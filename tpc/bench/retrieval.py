@@ -22,7 +22,7 @@ import json
 import sys
 from statistics import median
 
-from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_call, environment, gpu_lock, graph_of, order, passes, print_tails,
+from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_input, environment, gpu_lock, graph_of, order, passes, print_tails,
                               run_id, tail)
 
 OUT = RESULTS / "retrieval_bench.jsonl"
@@ -95,7 +95,7 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int =
         del graphs
         for impl, f in fns.items():                                     # the spread over the batches: each one timed alone
             out.append({"record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING, "kernel_rows": len(w),
-                        **tail(each_call(lambda j, f=f: f(xs[j]), len(xs), 3))})
+                        **tail(each_input(f, xs, 3))})
     return out, bad
 
 

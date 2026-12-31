@@ -28,7 +28,7 @@ import argparse
 import json
 from statistics import median
 
-from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_call, environment, gpu_lock, graph_of, order, passes, print_tails,
+from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_input, environment, gpu_lock, graph_of, order, passes, print_tails,
                               run_id, tail)
 
 OUT = RESULTS / "turned_bench.jsonl"
@@ -112,7 +112,7 @@ def run(a) -> int:
             del graphs
             for impl, f in fns.items():                               # the spread over the batches: each one timed alone
                 append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING,
-                             **tail(each_call(lambda j, f=f: f(xs[j]), len(xs), 3))})
+                             **tail(each_input(f, xs, 3))})
     report(rid)
     print("GATE PASS" if ok else "GATE FAIL (a setting whose gate failed was not timed)")
     return int(not ok)
