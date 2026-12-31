@@ -6,7 +6,41 @@ order, and the rule that decides it. The rule is written before anything is run.
 
 ## 1. Large batches: does the two-pass head keep its lead at batch 32 to 128, and would a rotated first pass help there?
 
-Proposed on 2026-12-30. Nothing in this entry has been run.
+Proposed on 2026-12-30. Step A was run the same day and is reported next; steps B, C and D have not been run.
+
+Entry 2, at the end of this file, is a second proposal.
+
+### Step A, measured: the lead is gone between batch 49 and 64, and at 128 the head is slower
+
+`headbench-20261230-225836-459f29` (laptop GPU, on mains, commit `d9f7d4e`, captured Qwen3-4B states, clock not
+pinned). The gate of every batch size passed before it was timed: 0 pruning errors, and the two-pass head gave the
+token of the kernel's own full scan on every timed row. Median of the rounds, in microseconds per call:
+
+| Batch | BF16 head | Two-pass | Against BF16 | Marlin FP8 | Marlin INT4 | Two-pass p50 / p95 / p99 | INT4: same token as BF16 |
+|---|---|---|---|---|---|---|---|
+| 1 | 1,466 | 433 | 3.39× | 717 | 385 | 426 / 471 / 488 | 50 of 50 |
+| 4 | 1,419 | 449 | 3.16× | 730 | 397 | 441 / 492 / 586 | 197 of 200 |
+| 8 | 1,438 | 480 | 3.00× | 745 | 410 | 467 / 554 / 605 | 395 of 400 |
+| 16 | 1,481 | 498 | 2.98× | 779 | 454 | 489 / 579 / 617 | 783 of 800 |
+| 17 | 1,932 | 911 | 2.12× | 793 | 613 | 870 / 1,140 / 1,303 | 838 of 850 |
+| 32 | 1,982 | 1,016 | 1.95× | 843 | 660 | 986 / 1,215 / 1,352 | 1,569 of 1,600 |
+| 33 | 1,976 | 1,433 | 1.38× | 943 | 823 | 1,406 / 1,569 / 1,900 | 1,629 of 1,650 |
+| 48 | 2,024 | 1,561 | 1.30× | 991 | 870 | 1,474 / 1,755 / 1,952 | 2,370 of 2,400 |
+| 49 | 2,031 | 2,009 | 1.01× | 1,172 | 1,039 | 1,895 / 2,152 / 2,492 | 2,417 of 2,450 |
+| 64 | 2,079 | 2,084 | 1.00× | 1,216 | 1,091 | 2,044 / 2,303 / 2,390 | 3,151 of 3,200 |
+| 128 | 2,332 | 4,168 | 0.56× | 2,487 | 2,242 | 4,095 / 4,630 / 4,815 | 6,314 of 6,400 |
+
+- The decision rule below applies: the lead is under 1.0× at batch 128, so the README states the batch size up to
+  which the head is faster, and step C opens. It is in [docs/ROADMAP.md](docs/ROADMAP.md), section 1.
+- The time steps up by 414, 418 and 448 µs at 17, 33 and 49 rows, which is about one first pass each. That
+  confirms the reading of the kernel below: the INT4 copy is loaded again for every 16 rows.
+- The survivors are not the cause. A row re-scored between 7.9 and 14.8 blocks of 9,496 on average at every batch
+  size of this run.
+- vLLM's INT4 head is faster than the two-pass head at every batch size, and from batch 17 by a growing margin
+  (1.49× at 17, 1.91× at 64). It is an approximate head: it picked another token than the BF16 head on 49 of 3,200
+  rows at batch 64. Marlin FP8 passes the two-pass head from batch 17 on.
+- The BF16 head itself steps from 1,481 to 1,932 µs between 16 and 17 rows and then grows slowly.
+- One GPU, one model, one run. An L40S was not run.
 
 ### The question
 
@@ -73,7 +107,8 @@ Two things follow, and both are predictions to test.
 
 ### Steps
 
-**A. Time the kernel that exists at larger batches.** No new code.
+**A. Time the kernel that exists at larger batches.** No new code. Done; the result is at the top of this entry.
+The run added batch 49, which an outside review asked for as a test of the boundary at 48 rows.
 
 ```bash
 python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt --m 16,17,32,33,48,64,128
@@ -116,3 +151,50 @@ overturn that.
   limit on it.
 - `docs/ROADMAP.md` has two open items that this feeds: dispatch to the plain head when the first pass sees no
   clear leader, and tighter bounds through rotation before quantization.
+
+## 2. Speculative decoding: is an approximate head enough on the draft model?
+
+Proposed on 2026-12-31, after an outside review raised it, and run the same night.
+
+### Measured: no difference in time, slightly fewer accepted tokens
+
+`e2e-20261231-012911-468eaf` (laptop, on mains, commit `783d955`, 512 held-out requests, three runs per arm).
+
+| | Stock | Two-pass on the draft head | Marlin INT4 on the draft head |
+|---|---|---|---|
+| Time per output token, p50 | 9.656, 9.678, 9.684 ms | 9.367, 9.372, 9.381 ms | 9.376, 9.367, 9.400 ms |
+| Draft tokens accepted per verification, of 3 | | 2.404, 2.409, 2.401 | 2.391, 2.387, 2.386 |
+| Draft tokens that differ from vLLM's draft head (verify run) | | 0 of 119,989 | 3,924 of 119,832 |
+
+By the rule below the approximate head is not a win: its runs overlap with those of the two-pass head. It is not
+a loss either. The entry is closed for this pair of models; a larger draft model or more draft tokens could differ.
+
+### The question
+
+A draft token is a proposal. The target model checks every one, so a wrong draft token costs an acceptance and
+never changes the output. The draft head therefore does not need the exact token, and vLLM's Marlin INT4 kernel
+is faster than the two-pass head at every batch size that was timed. Someone deploying speculative decoding would
+ask for that comparison before paying for an exact head on the draft model.
+
+### What is already measured
+
+| What | Result | Record |
+|---|---|---|
+| Two-pass on the draft head only, time per output token against stock | −3.1% on the laptop, −3.7% on an L40S | `e2e-20261230-235913-f18b4e`, `e2e-20261231-065642-5d3d49` |
+| Draft tokens accepted per verification, of 3 | 2.40 | `e2e-20261230-235913-f18b4e` |
+| Draft tokens of the two-pass head that differ from vLLM's draft head | 0 of 119,989 | `e2egate-20261231-000858-3308c4` |
+| The INT4 head against the two-pass head, kernel time at batch 1 and 16 | 385 against 433 µs, 454 against 498 µs | `headbench-20261230-225836-459f29` |
+| The INT4 head picks another token than the BF16 head | 17 of 800 rows at batch 16 (round to nearest, on the target model's head) | same |
+
+### Steps
+
+**A.** A new arm of the plugin: Marlin INT4 on the draft model's head, vLLM's own head on the target. Then the
+series of `docs/RESULTS.md`, section 7, with that arm next to `two-pass-draft`: 512 held-out requests, three runs
+per arm, about an hour on the laptop.
+
+**B.** Read three numbers: time per output token, accepted draft tokens per verification, and the share of draft
+tokens that differ from vLLM's draft head in a verify run.
+
+Decision, set now: the approximate draft head wins if its time per output token is below that of `two-pass-draft`
+with runs that do not overlap. If acceptance falls by more than the head saves, it loses, and the reason is
+recorded. Either way the output must equal the target's: the acceptance check of the verify run has to pass.

@@ -78,7 +78,7 @@ uv pip install --python .venv-cpu/bin/python numpy==2.3.5 pytest==9.2.0
 .venv-cpu/bin/python -m pytest -q
 ```
 
-Expected: `773 passed, 19 skipped` after about 40 seconds. The skipped tests need a CUDA GPU or the `transformers`
+Expected: `816 passed, 41 skipped` after about 35 seconds. The skipped tests need a CUDA GPU or the `transformers`
 package, which this small environment (0.8 GB) leaves out. The tests check that every bound encloses the native
 score, that the search returns the ids of the full scan (ties, masks, zero and non-finite inputs, k = 1 to k > N),
 and that a variant with a term of the bound removed is caught.
@@ -236,8 +236,12 @@ The times here and in the sections below are those of the laptop on 2026-12-30, 
 |---|---|---|
 | `states` | Qwen3-4B answers 64 questions of the fixed trace; its final hidden states (14,386 on the laptop) and its head (151,936 × 2,560, BF16) go to `cache/`, which is git-ignored | |
 | `head_check` | `prune errors 0, invalid ids 0` and `GATE PASS`: on every captured state the two-pass head returns the token of its own full native scan | `headcheck-20261228-203950-b1c599` |
-| `head_adversarial` | A last line with `"prune_errors": 0` and `"mutants_survived": []`, then `GATE PASS`. The suite attacks the bound on 186,361 rows, and each of seven deliberately broken variants of the bound is caught | `headadv-20261228-205029-92a38d` |
+| `head_adversarial` | A last line with `"prune_errors": 0` and `"mutants_survived": []`, then `GATE PASS`. The suite attacks the bound on 191,161 rows, runs every one of them unpruned as well, and each of seven deliberately broken variants of the bound must be caught. It takes 80 s now | `headadv-20261230-225835-0b938a` |
 | `head run` | A table like the one in A2, with `GATE PASS` for every batch size. On the laptop the two-pass head takes 436 to 534 µs and the BF16 head 1,421 to 1,485 µs: 2.8 to 3.4 times faster, with the same token on every row. The approximate INT4 head is faster still, 387 to 471 µs, and returns another token on some rows (17 of 800 at batch 16) | `headbench-20261228-203958-9f3284` |
+
+`python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt --m 1,4,8,16,17,32,33,48,49,64,128` takes the head to
+larger batches (15 minutes). On the laptop the lead falls to 1.95× at batch 32, 1.30× at 48, 1.00× at 64 and 0.56×
+at 128, with steps in the time at 17, 33 and 49 rows (`headbench-20261230-225836-459f29`).
 
 `python -m tpc.bench.head run --cache cache/states_qwen3-4b.pt --clock 660` repeats the timing with the graphics
 clock pinned, which is the fair comparison on a GPU that sits at its power cap (`headbench-20261228-210019-e4d831`).
@@ -261,9 +265,12 @@ The second table shows that a right draft token is no better as a pruning seed t
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --verify          # 5 minutes
 ```
 
-This serves 64 requests of the fixed trace twice with vLLM's own head (`stock`) and twice with the two-pass head,
-each time with a fresh server, and then once more as a verify run, in which vLLM's own head is computed next to the
-two-pass head and every token is compared. Expect lines like these (laptop, `e2e-20261230-141321-8aa4fa`):
+This serves 64 requests of the fixed trace once as a verify run, in which vLLM's own head and the unpruned kernel
+are computed next to the two-pass head and every token is compared, and then twice with vLLM's own head (`stock`)
+and twice with the two-pass head, each time with a fresh server. The verify run comes first since 2026-12-30: if
+its gate does not pass, the command stops with `no timed run was started`. Expect lines like these (laptop,
+`e2e-20261230-141321-8aa4fa`, recorded when the verify run still came last and had no full-kernel comparison; a
+run of today adds `pruned against the full kernel (same state, weights and batch): 0 of N rows differ`):
 
 ```
 arm               runs  TTFT p50  TTFT p95  TPOT p50  TPOT p95  step ms   tok/s  KV tokens   tokens from the arm's head
@@ -281,6 +288,12 @@ Two things in this output need a word.
   The gate is check B: every differing token is scored again on the CPU with the pinned arithmetic of
   `tpc/arith.py`, and the two-pass head must have returned that scorer's token in every case. It needs
   `cache/states_qwen3-4b.pt` from B3; without the file the gate prints `GATE NOT RUN`, which is not a pass.
+- This gate can fail without a pruning error, and it has, once. The kernel's own full scan and the tree scorer add
+  the same products in different orders, and at a rounding midpoint they can pick different tokens. In
+  `e2e-20261231-004912-7cd35f` one token of 292,602 was the kernel's and not the tree's, the gate printed `GATE
+  FAIL: the head equals the pinned native scorer in 2 of 3 replayed cases`, and the series stopped. The line
+  `pruning changed the kernel's token in 0 of 292602 rows` in the same output is the check that pruning was not
+  the cause. [docs/RESULTS.md](docs/RESULTS.md), section 7, has the row.
 - TPOT (time per output token) is what a head can change. TTFT is mostly prompt processing and varies from run to
   run. The answer accuracy of this short series means little, because more than half of the answers are cut off at
   256 tokens.
@@ -296,6 +309,8 @@ time it took on the laptop:
 | `e2e-20261229-103726-06a727` | `--trace traces/gsm8k_heldout.jsonl --requests 1119 --max-tokens 512 --rounds 3 --arms stock,two-pass,marlin-int4,marlin-int4-gptq` | 107 min for 10 of 12 runs | Three runs per head, with a calibrated INT4 head. A crash of the laptop cut it short |
 | `e2e-20261229-125942-6dd267` | `--trace traces/gsm8k_heldout.jsonl --requests 1119 --max-tokens 512 --rounds 1 --arms stock,two-pass` | 22 min | The two runs the crash had cost |
 | `e2e-20261229-090746-fc9bd7` | `--trace traces/svamp_1000.jsonl --requests 1000 --max-tokens 512 --rounds 3 --arms stock,two-pass,marlin-int4,marlin-int4-gptq --verify-arms two-pass,marlin-int4,marlin-int4-gptq` | 90 min | The same on SVAMP |
+| `e2e-20261230-233921-78cee4` | `--trace traces/gsm8k_heldout.jsonl --requests 128 --rounds 3 --arms stock,two-pass,marlin-int4-gptq,bf16-direct --verify` | 20 min | The held-out latency series again from a committed revision, with the calibrated INT4 head: −5.6%, and INT4 0.5% faster |
+| `e2e-20261231-004912-7cd35f` | `--trace traces/gsm8k_heldout.jsonl --requests 1119 --max-tokens 512 --rounds 3 --arms stock,two-pass,marlin-int4-gptq --verify-arms two-pass,marlin-int4-gptq` | 26 min, two verify runs only | The accuracy series again. Its gate failed on 1 of 292,602 tokens, so no timed run was made |
 
 The `marlin-int4-gptq` arm serves a calibrated 4-bit copy of the head, which has to be built first:
 `python -m tpc.bench.int4_gptq --cache cache/states_qwen3-4b.pt --out cache/head_int4_gptq_qwen3-4b.pt`. That takes
@@ -321,17 +336,27 @@ cache/states_qwen3-0.6b_smoke.pt --requests 16 --concurrency 4 --rounds 1 --max-
 
 ```bash
 python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --requests 512 --max-tokens 512 \
-    --rounds 3 --arms stock,two-pass-target,two-pass --verify-arms two-pass,two-pass-target \
+    --rounds 3 --arms stock,two-pass-target,two-pass-draft,two-pass --verify-arms two-pass,two-pass-target \
     --serve-args '--speculative-config {"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}'
 ```
 
-This took 38 minutes on the laptop. Qwen3-0.6B drafts three tokens and Qwen3-4B verifies them. `two-pass-target`
-puts the two-pass head on the verifying model only, `two-pass` on both models.
+This took 50 minutes on the laptop with four arms (38 with three). Qwen3-0.6B drafts three tokens and Qwen3-4B
+verifies them. `two-pass-target` puts the two-pass head on the verifying model only, `two-pass-draft` on the draft
+model only, and `two-pass` on both. A fifth arm, `marlin-int4-draft`, puts vLLM's approximate INT4 head on the
+draft model only.
 
 | | vLLM's heads | `two-pass-target` | `two-pass` | Tokens that differ in the verify runs | Series |
 |---|---|---|---|---|---|
 | Laptop, TPOT p50 | 9.713 ms | 9.532 ms (−1.9%) | 9.250 ms (−4.8%) | 2 of 156,008 and 1 of 156,492, both gates passed | `e2e-20261229-135320-5a282e` |
 | L40S, TPOT p50 | 6.571 ms | 6.430 ms (−2.2%) | 6.197 ms (−5.7%) | 5 of 156,560 and 2 of 155,836, both gates passed | `e2e-20261229-221927-13e4c5` |
+
+| Laptop, with the draft-only arm | 9.690 ms | 9.536 ms (−1.6%) | 9.214 ms (−4.9%) | 1 of 156,492 and 1 of 155,904, both gates passed | `e2e-20261230-235913-f18b4e` |
+| L40S, with the draft-only arm | 6.574 ms | 6.432 ms (−2.2%) | 6.201 ms (−5.7%) | 2 of 156,084 and 2 of 155,660, both gates passed | `e2e-20261231-065642-5d3d49` |
+
+The draft-only arm alone gave −3.1% on the laptop (9.386 ms) and −3.7% on the L40S (6.330 ms), and the laptop
+series counted 2.40 of 3 draft tokens accepted per verification. With `--arms stock,two-pass-draft,marlin-int4-draft
+--verify-arms marlin-int4-draft` (34 minutes, `e2e-20261231-012911-468eaf`) the approximate draft head was as fast
+as the two-pass one (−3.1% against −3.2%, runs overlap) and 3,924 of its 119,832 draft tokens differed from vLLM's.
 
 With a draft model the head also scores the positions of rejected draft tokens, so the report shows more head rows
 than generated tokens. The L40S series is the `spec` job of [C3](#c3-the-larger-jobs).
@@ -446,7 +471,10 @@ The first two commands fetch one file of 44 MB at a fixed revision and turn it i
 pairs. The third embeds them with `sentence-transformers/all-MiniLM-L6-v2` and ends with `corpus (75215, 384),
 queries 2048, fit queries 8192`.
 
-The kernel takes a multiple of its block size, so the output says 75,200 rows. On this corpus the rotated first
+The recorded runs below searched 75,200 rows, because the kernel takes a multiple of its block size and the
+benchmarks rounded the corpus down. Since 2026-12-30 they search all 75,215 and fill the last block with copies of
+the last row, which can never win. They also time every query in a new order per round instead of 20 random
+batches, print p50, p95, p99 and the slowest call, and print what each index costs to build. On this corpus the rotated first
 pass loses to the plain two-pass kernel in every setting: 42.6 µs at best (`turned-2e`) against 33.6 µs at batch 1,
 and 53.2 against 41.3 µs at batch 16 (`turned-20261229-160004-41563e`). Against FAISS the plain two-pass kernel
 takes 46.4 µs at batch 1 where FAISS with FP16 storage takes 147.8 µs, and the pinned scorer's passage scores below
@@ -666,6 +694,10 @@ GPU with 16 GB, driver 580.196.07, Ubuntu 22.04, on mains power at every step.
   with pyarrow 27.0.0 added, both corpora built from the public data sets, and every command of B2 to B10. Every
   command ended without an error and every gate passed. The table has the time of each command, what it gave and
   the run it recorded. These records carry the clean commit id `a414f02`.
+- On 2026-12-30 and 31, after an outside review, the gates and the decisive timings were made again in the working
+  repository at commits `d9f7d4e`, `0504c1d` and `783d955`, each with nothing uncommitted under `tpc/`, `tests/` or
+  `cloud/`. The second table below has them. The tests gave `853 passed, 4 skipped` in the locked environment with
+  the GPU and `816 passed, 41 skipped` in the CPU environment of path A.
 - Path C: `modal run cloud/modal_app.py --e2e` from the same clone (`suite-20261230-223932-83ee25`, all eleven steps
   passed), and `fetch` of a stored job from an environment that holds nothing but the Modal client. The nine files
   it brought back equal the committed ones.
@@ -697,6 +729,25 @@ GPU with 16 GB, driver 580.196.07, Ubuntu 22.04, on mains power at every step.
 | B10 | First pass below 4 bits | 164 | The counts of the recorded run, to the digit | `headbits-20261230-160944-a6b58b` |
 | C3 | Indexer study on the captured tensors | 489 | `1920/1920` on every line; `turned / plain = 1.046` | `indexerturned-20261230-161253-e5affd` |
 
+The runs of 2026-12-30 and 31, from committed revisions:
+
+| Section | Step | Seconds | What it gave | Recorded as |
+|---|---|---|---|---|
+| B3 | Gate of the head | 25 | `GATE PASS`, 0 prune errors on 14,386 states | `headcheck-20261230-225714-95c209` |
+| B3 | Adversarial suite, every row unpruned too | 80 | `GATE PASS`; 191,161 rows, 7 of 7 broken variants caught | `headadv-20261230-225835-0b938a` |
+| B3 | Head timing at batch 1 to 128 | 902 | 3.39 times faster at batch 1, 1.00 at 64, 0.56 at 128 | `headbench-20261230-225836-459f29` |
+| B5 | vLLM, held-out latency, four heads, verify run first | 1,192 | TPOT p50 −5.6%; calibrated INT4 −6.1%; 0 of 28,922 tokens differ; gate passed | `e2e-20261230-233921-78cee4` |
+| B5 | vLLM, held-out accuracy, verify runs | 1,532 | **`GATE FAIL`**: 3 of 292,602 tokens differ and 1 is not the tree scorer's; pruning changed 0 rows; no timed run | `e2e-20261231-004912-7cd35f` |
+| B6 | Speculative decoding, four arms | 2,999 | −1.6%, −3.1%, −4.9%; both gates passed | `e2e-20261230-235913-f18b4e` |
+| B6 | Approximate head on the draft model | 2,025 | −3.1% against −3.2% for the two-pass head | `e2e-20261231-012911-468eaf` |
+| B7 | Rotated first pass, every query (`--stored 1,2,3,4 --fit both`) | 671 | `turned-2e`: 372.8 µs at batch 1, 482.3 µs at batch 16 | `turned-20261230-232626-b43bc3` |
+| B7 | Kernel time, every query | 105 | 858.2 against 2,948.9 µs at batch 1 (3.44 times) | `retrieval-20261230-233737-3712c1` |
+| B7 | Against FAISS, every query, a new order per round | 226 | 3.54 and 5.39 times faster; 8.02 and 10.52 times with `turned-2e-corpus` | `faiss-20261231-012526-3d0421` |
+| B7 | Rotated first pass, a new order per round (`--stored 2,3 --fit both --mix yes`) | 236 | `turned-2e-corpus`: 371.5 µs and 465.9 µs | `turned-20261231-012129-a3d4b7` |
+| C3 | Indexer study on the captured tensors | 596 | `1920/1920` on every line; `turned / plain = 1.046` | `indexerturned-20261231-020257-7ac8fc` |
+| C3 | Modal L40S: FAISS and the rotated kernel, every query | 1,330 for four steps | 3.86 and 4.27 times faster than FAISS; 8.49 and 8.31 times rotated | `faiss-20261231-070249-2b94e9`, `turned-20261231-070621-bf9fdd` |
+| C3 | Modal L40S: speculative decoding, four arms | 2,566 on the client's clock | −2.2%, −3.7%, −5.7%; both gates passed | `e2e-20261231-065642-5d3d49` |
+
 The seconds are wall-clock times of each command, from the log of this check. They tell a reader how long to wait
 and are not results. The whole table is 96 minutes; without the embeddings of the large corpus, which a second
 visit finds in `cache/`, it is 78 minutes.
@@ -706,8 +757,10 @@ What was not checked:
 - The larger Modal jobs of C3 were not run again. Their times are from 2026-12-29, before the last edits to
   `cloud/modal_jobs.py` (comments, one renamed variable, and which files count as uncommitted). Of that script only
   `fetch` has run since.
-- The long serving series of B5 and the series of B6 were not repeated. Their arguments were read from the
-  records.
+- The three-run accuracy series of B5 (1,119 questions, and SVAMP) has not been repeated from a committed revision:
+  the gate of its verify run failed on 2026-12-31, as the table says.
+- The first run of the rotated kernel on 2026-12-30 (`turned-20261230-231339-53ad57`) ended with an out-of-memory
+  error after its gates and mean timings were recorded; `turned-20261230-232626-b43bc3` is the complete one.
 - Nothing was run on a Mac.
 - `cloud/runpod_bootstrap.sh` has never been run.
 - The only GPUs that have run this code are the laptop's and Modal's L4, L40S and H200.

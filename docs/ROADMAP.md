@@ -18,6 +18,29 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
 - [x] Accuracy with three runs per head, a second data set (SVAMP) and a calibrated INT4 head
       (`e2e-20261229-103726-06a727`, `e2e-20261229-090746-fc9bd7`). The round-to-nearest INT4 head lost answers on
       GSM8K, the calibrated one did not clearly, and on SVAMP no head stood out.
+- [x] The head at batch 17 to 128 (`headbench-20261230-225836-459f29`): 1.95× over the BF16 head at batch 32, 1.30× at
+      48, 1.00× at 64, 0.56× at 128. The first pass is loaded once per 16 rows, and the time steps up at 17, 33 and 49.
+- [ ] A first pass that reads its INT4 copy once for more than 16 rows. Until it exists the head is a win up to batch
+      48 on the laptop GPU and a loss at 128. A kernel change: its own gate and a passing adversarial suite before any
+      timing, and `ROUND`, `SLACK` and `BOUND_UP` stay as they are (`backlog.md`, entry 1, step C).
+- [x] Two wrong winners that an outside review of 2026-12-30 found, on synthetic inputs: tiny head rows whose FP32
+      norms underflowed, and a search run inside `torch.autocast`. Fixed, with the supported numeric range stated in
+      `docs/METHOD.md` ("Where the bounds hold"), tests in `tests/test_numeric_domain.py` and a new family in the
+      adversarial suite (`headadv-20261230-225835-0b938a`: 191,161 rows, every one also unpruned, 0 errors).
+- [x] The serving gate compares every row of a verify run with the unpruned kernel (check C), refuses a run without
+      complete comparisons, checks the fingerprint of the head weights, and runs before any timed arm.
+- [ ] **Open decision: what the serving gate demands.** In `e2e-20261231-004912-7cd35f` one token of 292,602 was the
+      kernel's full-scan token and not the token of the tree scorer in `tpc/arith.py`, and the gate failed
+      (`e2egate-20261231-011439-46b961`); pruning changed 0 rows. Either the gate passes on the comparison with the
+      kernel's own full scan and reports the tree comparison as a count, or the kernel's second pass has to sum in
+      the tree's order. Until it is decided, the three-run accuracy series with the calibrated INT4 head from a
+      committed revision is not run.
+- [ ] The rate at which the tree scorer and the kernel's full scan pick different tokens on captured states. The
+      gate replays only tokens that differ from vLLM's head, so it sees a part of them.
+- [ ] A matched comparison with another screened head (the prior-art list has two public ones) under the same
+      weights, batches, reference, tie rule, GPU and memory budget. The BF16 head and Marlin answer other questions.
+- [ ] A workload limited by KV-cache memory, at a fixed arrival rate. The INT4 copy costs 4.8% of the KV cache
+      (30,208 against 31,744 tokens), which could reverse the result there.
 - [ ] A second and third model family (the head width and vocabulary change the balance): Qwen3-8B, a Llama, a Gemma.
 - [ ] Data-centre GPUs (L4, L40S, H100) through `cloud/modal_app.py --tier full`. Memory bandwidth differs a lot from
       a laptop GPU, and so may the gain.
@@ -62,6 +85,12 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
       seed can force a full scan. Keep the leader search.
 - [x] The vLLM plugin handles steps with draft tokens and the draft model's head. Time per output token −4.8% on the
       laptop and −5.7% on a Modal L40S (`e2e-20261229-135320-5a282e`, `e2e-20261229-221927-13e4c5`), gates passed.
+- [x] An arm with the two-pass head on the draft model only (`e2e-20261230-235913-f18b4e` on the laptop,
+      `e2e-20261231-065642-5d3d49` on an L40S): −3.1% and −3.7% alone, against −1.6% and −2.2% for the target head
+      alone and −4.9% and −5.7% for both. The plugin counts accepted draft tokens: 2.40 of 3 per verification.
+- [x] An approximate head on the draft model only (`e2e-20261231-012911-468eaf`): Marlin INT4 there is as fast as the
+      two-pass head (−3.1% against −3.2%, runs overlap) and loses a little acceptance (2.39 against 2.40 of 3 draft
+      tokens; 3.3% of its draft tokens differ from vLLM's). No reason to prefer either on this pair of models.
 - [ ] Other draft lengths, a larger target model, and draft heads above 64 rows per step.
 - [ ] Sampling-based verification needs probabilities, not an argmax. Out of scope until top-k sampling works.
 
@@ -80,6 +109,14 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
 - [x] Axes fitted to the corpus instead of to queries: as fast or faster, fewer blocks re-scored
       (`turned-20261229-160612-8c934b`). On 75,200 passages the turned kernel is slower than the 4-bit kernel
       (`turned-20261229-160004-41563e`).
+- [x] Timings over every query instead of 20 random batches per size, with p50, p95, p99 and the slowest call, and
+      the whole corpus searched (`turned-20261230-232626-b43bc3`, `faiss-20261230-232029-2c7bfc`,
+      `faiss-20261231-070249-2b94e9`). The ratios held; the one-group setting at batch 1 was understated 1.6 times.
+      With a new order every round, build time and extra storage: `turned-20261231-012129-a3d4b7`,
+      `faiss-20261231-012526-3d0421`.
+- [ ] The corpus file stores the labelled passages before the sampled distractors, and the lower id wins a tie.
+      Shuffle the storage independently of the labels and report retrieval metrics (recall, nDCG) before any claim
+      about relevance. So far only the loss of score against the true best is measured.
 - [ ] A native scorer for retrieval that compares in FP32, so that the kernel returns the passage an FP32 scan
       returns. It changes the pinned scorer and the meaning of the bound: derivation in `docs/METHOD.md`, enclosure
       tests and the adversarial suite first. Until then the retrieval result is "a BF16 scan's answer, faster".
@@ -113,6 +150,12 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
       2026-12-30 from a fresh clone for the gates, the kernel timings and the short serving series (the last section
       of `how-to-repro.md` lists the runs). Still open: the long serving series (held-out latency and accuracy,
       SVAMP, speculative decoding) and the runs on an L40S.
+      On 2026-12-30 and 31 the head gate, the adversarial suite, the head up to batch 128, retrieval and FAISS over
+      every query, the held-out latency series, speculative decoding and the indexer study were repeated from commits
+      `d9f7d4e` and `0504c1d` (`docs/RESULTS.md`, section 7), retrieval and speculative decoding also on an L40S. Still open: SVAMP, and the held-out accuracy series, whose
+      gate failed (section 1).
+- [ ] Records name the model, and since 2026-12-31 its revision. The tokenizer, the data set revision and the
+      capture files are not pinned by a hash yet.
 
 ## Stopping rules
 

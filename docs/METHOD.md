@@ -97,7 +97,7 @@ different claims apart.
 | Claim | Meaning | Made here? |
 |---|---|---|
 | Exact selected set | Same ids as the pinned native scorer and tie rule | Yes, tested |
-| Exact selected scores | Native scores of the selected ids are also returned | Optional (`ordered=True`) |
+| Exact ranking of the selected ids | The ids come back best first, by native score and tie rule | Optional (`ordered=True`). No score tensor is returned |
 | Bitwise model equivalence | Every later number in the model is identical | No. That also needs the same order, accumulation and sampling downstream |
 | Quality preserved | Task scores or recall stay close | Not the claim. This method does not approximate |
 | Recovers lost precision | Better than the model's own FP8 or BF16 values | No. The native values are the reference, whatever precision they have |
@@ -132,15 +132,34 @@ is counted, not guaranteed, and it is not complete (next section). The indexer's
 reference, not the arithmetic of any serving backend: matching a backend bit for bit means pinning that backend's
 data type, order and tie rule first.
 
+### Four questions, four comparisons
+
+A result is only as good as the comparison behind it, and the comparisons answer different questions. Every ranking
+below takes the higher score first and the lower id on a tie.
+
+| Question | The comparison that decides it | Where it is run |
+|---|---|---|
+| Did pruning change the kernel's result? | Same state, same weights, same batch: the pruned call against `head(x, prune=False)`, which re-scores every block with the same arithmetic | `head_check`, the adversarial suite (every row), and every row of a verify run in vLLM |
+| Did a PyTorch search change its result? | The full fixed-tree scan of `tpc/arith.py` or `tpc/indexer/reference.py` | The tests and every work study |
+| Does the head agree with stock vLLM? | The same state through vLLM's own head. A count, with its replay | Check A and Check B below |
+| Did the user get the same text or quality? | Generated texts and task scores, against repeated stock runs | The serving reports: identical texts, and answers scored |
+
+The first two rows are what "exact" means in this repository. The kernel's reference and the PyTorch reference are
+two scorers of the same formula and can themselves disagree at a rounding midpoint: on 2,048 rows built to sit on
+one, they chose different ids on 159, while pruned and unpruned kernel agreed on all of them (an outside review of
+2026-12-30 measured this; the construction is `at_midpoint` in `tpc/bench/head_adversarial.py`). So "the kernel
+equals its own full scan" is the kernel's guarantee, and "the kernel equals the tree scorer" is a count.
+
 ### The serving gate
 
-Inside vLLM a verify run computes vLLM's own head next to the two-pass head on every step. Two checks follow, and
-they are not of the same kind.
+Inside vLLM a verify run computes two more heads next to the two-pass head on every step: vLLM's own, and the
+two-pass kernel with pruning switched off. Three checks follow, and they are not of the same kind.
 
 | | What it is | What it decides |
 |---|---|---|
 | **Check A** | The number of compared tokens that differ from vLLM's own head | Nothing. It is printed and recorded for every verify arm |
 | **Check B** | Every differing token is scored again on the CPU with `tpc/arith.py`: exact products, the fixed tree sum, one rounding to BF16, lower id on a tie. The head must have returned that scorer's token in every case | `GATE PASS` or `GATE FAIL`, and the exit code |
+| **Check C** | On every row of every step, the pruned token against the unpruned kernel's (`prune=False`), for the target's head and for a draft model's head | One differing row is `GATE FAIL` |
 
 **Why Check A cannot be the gate.** vLLM's head is a BF16 matmul that adds the same products in another order. A
 sum that lands next to a midpoint between two BF16 values can round up in one order and down in the other. Scores
@@ -155,16 +174,37 @@ demand vLLM's summation order, which the method never promised and a different B
 
 - It checks the claim of this section at exactly the places where the two heads disagree: the selected id is the
   pinned scorer's. A candidate that was ruled out wrongly would show up here as a FAIL.
-- It is silent about tokens on which the two heads agree. Those are covered by the kernel's own gate and
-  adversarial suite, which compare with the full scan on every row.
+- It is silent about tokens on which the two heads agree: a pruning error whose wrong token happens to equal
+  vLLM's would pass it. Check C closes that: it compares every row with the kernel's own full scan, in the server,
+  on the states the server saw. Check B also uses another reference than the kernel's (the tree scorer), so at a
+  rounding midpoint it could fail a correct pruning decision. That is the stricter claim and it stays a gate.
+- **It has failed once on served text.** In the verify run of `e2e-20261231-004912-7cd35f`, 3 of 292,602 tokens
+  differed from vLLM's head, and in one of them the two-pass head did not return the tree scorer's token
+  (`e2egate-20261231-011439-46b961`, GATE FAIL). The true score, 39.12500378, lies just above the midpoint of 39.0
+  and 39.25. The tree's FP32 sum is 39.125 exactly and rounds to even, 39.0, a tie that the lower id wins; the
+  kernel's FP32 sum in its own order stays above the midpoint and rounds to 39.25. Check C passed on every row of
+  that run, so pruning was not involved. The series stopped there, as the rule above says. Check B sees only rows on
+  which the head and vLLM differ, so it does not measure how often the kernel's full scan and the tree scorer
+  disagree. Which of the two the served head must equal is an open decision ([ROADMAP.md](ROADMAP.md), section 1).
+- **Coverage is part of the verdict.** The gate is `NOT RUN`, never a pass, if no row was compared, if the compared
+  rows are not all the rows the head produced, if the full-kernel rows are not the compared rows, or if the plugin's
+  counters are missing.
+- **The weights are fingerprinted.** The plugin records sums over the bit patterns of the served head, and the
+  replay refuses weights with another fingerprint. A model name is not enough: a re-upload under the same name
+  would replay against other numbers. From 2026-12-31 the record also carries the model's revision.
 - **No sampling.** The plugin saves at most 64 differing cases per server. A run with more differing tokens than
   saved cases is `GATE FAIL` ("not fully covered"), whatever the saved ones show.
 - **No weights, no verdict.** Without the served model's head weights the result is `GATE NOT RUN`, and the command
   ends with an error. A run without any differing token passes with nothing to replay.
 - It applies only to arms that promise the pinned scorer's token (two-pass). Marlin INT4 is approximate and the
   plain BF16 control is vLLM's own arithmetic: for both, the count of Check A is the result.
-- It runs on the CPU after the last server has stopped. A timed run never computes a second head and never saves a
-  case.
+- **The gate comes before the timing.** The verify runs are made first and their gate runs on the CPU while no
+  server is up. If it does not pass, no timed run is started. A timed run never computes a second head and never
+  saves a case.
+- **Reports name the gate.** `tpc.e2e.run report` and `tpc.bench.energy report` print whether a series has a
+  passing gate of its own. After a failed gate they print no comparison for the gated arms. A series without a
+  verify run is marked as measurements without a gate; several recorded series are of that kind, and their head was
+  checked in another series.
 
 ## 5. Numeric care
 
@@ -189,10 +229,42 @@ Further rules:
 - **Weights that cannot be certified are refused when the index is built**: NaN, infinity, or values too large for
   an FP16 scale.
 
+### Where the bounds hold
+
+The terms above are statements about IEEE FP32 and FP64 values that neither overflow nor underflow, computed by the
+operations the code names. Two inputs once left that range without being noticed, and each returned a wrong winner
+(an outside review of 2026-12-30 found both; `tests/test_numeric_domain.py` keeps them).
+
+| Case | What went wrong | What holds now |
+|---|---|---|
+| A search inside `torch.autocast` | The first pass is a matrix product of FP32 tensors. Autocast runs it in BF16, where the result is off by up to 2⁻⁹ of itself; the bound allows for 2⁻²⁴. All four PyTorch searches dropped the winner, with either selection rule | Every function that builds a low-bit copy, a bound or a native score switches autocast off for its own arithmetic (`tpc.arith.ieee`). The rotated kernel's query transform does the same |
+| Head weights near 2⁻⁷⁶ with a query near 2⁶⁰ | `pack()` computed row norms in FP32, where such squares are zero. The stored norm was zero, the last bound term vanished, and the kernel pruned every block and returned id 0 | Norms are computed in FP64 and each stored code is checked against the FP64 value. A head whose largest row norm is below 2⁻⁴⁰ is refused. A row with ‖x‖² outside 2⁻⁴⁰ to 2¹⁰⁰ is scored by the full rescore and counted (`full_scans`). The block of the first pass's winner is always rescored, so the result is never a made-up id |
+
+Neither fix loosens a bound: the first removes an arithmetic the bound never covered, the second makes a stored
+norm larger and sends more rows to the full scan. Neither case was found in a recorded run: the captured states
+and the serving runs had ordinary magnitudes and no autocast region.
+
+What is proved and what is measured are different things:
+
+- **Proved, given IEEE arithmetic:** the PyTorch reference. Its products are exact in the wider type, its sums are
+  in a fixed order, and every rounding has a term.
+- **Argued, then tested on one GPU and compiler:** the Triton kernel. Its first pass and its bound run on tensor
+  cores, whose accumulation order, rounding and treatment of subnormal values NVIDIA does not specify. `ROUND` and
+  `BOUND_UP` are derived for any order and for truncation or rounding, and the supported range keeps every operand
+  a normal number; that the hardware stays inside those assumptions is checked by the gate and the adversarial
+  suite on an RTX 4090 Laptop GPU, an L4 and an L40S, not proved for other hardware.
+- **Not handled as a full scan in the kernel:** rows with NaN or infinite values get a valid id and do not disturb
+  other rows; the PyTorch reference sends such rows to a counted full native scan.
+
+An index keeps the caller's native weights next to a low-bit copy made once. Editing the weights in place afterwards
+makes the copy stale: the PyTorch indexes refuse to search then (`tpc.arith.unchanged`), and the vLLM plugin switches
+the head off when vLLM replaces the weights. The Triton head itself does not watch its weights.
+
 The Triton head has its own, separately derived allowances (`ROUND`, `SLACK`, `BOUND_UP` in `tpc/head/kernel.py`). They
 must not be loosened to improve pruning. `tpc/bench/head_adversarial.py` attacks them: quantization-error vectors as
-queries, near-ties, scaled inputs from 2⁻¹⁰⁰ to 2¹⁰⁰, non-finite rows, and seven deliberately broken variants of
-the bound that the suite must catch.
+queries, near-ties, scaled inputs from 2⁻¹⁰⁰ to 2¹⁰⁰, weights and queries scaled together from 2⁻¹²⁰ to 2⁹⁹,
+non-finite rows, and seven deliberately broken variants of the bound that the suite must catch. Every row is also
+run unpruned, and a broken variant that survives fails the suite.
 
 ## 6. Indexer scores
 

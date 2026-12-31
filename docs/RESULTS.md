@@ -18,17 +18,19 @@ How to read the tables:
   on Modal GPUs (L4, L40S, H200).
 - A rotated first pass is one that scores in a basis fitted to data instead of the stored one. The code and the
   records call this `turned`; the bound for it is in [METHOD.md](METHOD.md), section 9.
-- Measured on 28 to 30 December 2026. Most records carry a commit id that ends in `-dirty`;
-  [results/README.md](../results/README.md) says what that does and does not mean.
+- Measured on 28 to 31 December 2026. Most records of sections 1 to 6 carry a commit id that ends in `-dirty`;
+  [results/README.md](../results/README.md) says what that does and does not mean. Section 7 repeats the decisive
+  runs from committed revisions, after the fixes that an outside review asked for.
 
 | Section | In one line |
 |---|---|
-| [1. Output head](#1-output-head) | 2.8–3.4× faster as a kernel, −5.6% time per output token inside vLLM, level with an approximate INT4 head that loses accuracy |
-| [2. Speculative decoding](#2-speculative-decoding) | About 3.1× on the verification step, −4.8% and −5.7% time per output token inside vLLM |
+| [1. Output head](#1-output-head) | 3.0–3.4× faster as a kernel up to batch 16, level with the BF16 head at batch 64 and slower at 128; −5.6% time per output token inside vLLM, 0.5% behind a calibrated INT4 head that is approximate |
+| [2. Speculative decoding](#2-speculative-decoding) | About 3.1× on the verification step, −4.9% and −5.7% time per output token inside vLLM; the draft model's head is the larger share |
 | [3. Sparse-attention indexer](#3-sparse-attention-indexer) | Exact, but 4 bits prune poorly on captured tensors; 6 bits halve the modelled bytes; a rotation is a loss. No kernel, no time |
-| [4. Embedding search](#4-embedding-search) | 3.7–3.8× over a BF16 matmul and 3.5–5.4× over FAISS on 1,048,576 passages, more with a rotated first pass; the answer is a BF16 scorer's, not FAISS's |
+| [4. Embedding search](#4-embedding-search) | 3.4–3.8× over a BF16 matmul and 3.5–5.4× over FAISS on 1,048,576 passages, timed over every query; more with a rotated first pass, which has a longer tail; the answer is a BF16 scorer's, not FAISS's |
 | [5. Energy](#5-energy) | −5.5% GPU energy per output token; the watts do not change, the time does |
 | [6. The suite on a second GPU](#6-the-suite-on-a-second-gpu) | All steps and gates pass on a Modal L4 from a clean image |
+| [7. After an outside review](#7-after-an-outside-review-the-fixes-and-the-measurements-repeated) | Two wrong winners on synthetic inputs fixed, a stricter serving gate, and the head, serving, speculative and retrieval runs repeated from committed revisions. One serving gate failed: 1 token of 292,602 is the kernel's full-scan token and not the tree scorer's |
 
 ## 1. Output head
 
@@ -58,6 +60,9 @@ Latency of the head alone, in mean microseconds per call over 50 different batch
 
 Marlin FP8 and INT4 are vLLM's quantized matmul kernels used as approximate heads. INT4 is slightly faster than
 two-pass, and picks another token than the BF16 head on 17 of 800.
+
+**This table stops at batch 16, and the lead does not last beyond it.** Measured later up to batch 128
+([section 7](#the-head-at-batch-1-to-128)): 1.95× at batch 32, 1.00× at 64, 0.56× at 128.
 
 The clock and the tail both qualify this table.
 
@@ -241,7 +246,9 @@ draft model gets a second two-pass head over its own weights (151,936 × 1,024).
 | Correct of 512, laptop | 478, 478, 477 | 480, 478, 477 | 474, 482, 476 |
 | Correct of 512, Modal | 477, 477, 478 | 477, 477, 476 | 478, 476, 477 |
 
-- More than half of the gain comes from the draft model's head, which runs three times per step.
+- More than half of the gain comes from the draft model's head, which runs three times per step. This table
+  cannot show that by itself, because it has no arm with the draft head alone; the series with that arm is in
+  [section 7](#speculative-decoding-with-a-draft-only-arm) and confirms it.
 - All 18 timed runs are valid, with 0 fallback steps. Time to first token did not change (107–111 ms on the laptop).
 - Verify runs, with vLLM's own heads alongside. Laptop: 2 of 156,008 verification tokens and 1 of 119,593 draft
   tokens differ (`e2egate-20261229-143116-d121e5`, GATE PASS: both verification tokens are the pinned scorer's).
@@ -330,7 +337,11 @@ end); the third document was used only to fit rotations and bit plans. Run `inde
   different directions: the queries' 32 strongest directions hold 28.9% of the keys, and the keys' hold 16.7% of the
   queries. With rotations and bit plans fitted on another document, the best rotated first pass read 0.533× of a
   native scan against 0.510× for the best plain one on the same rows: 1.046× the bytes, a loss (1.016–1.056× in
-  each of the ten layers). Before the run, 0.8× or less had been set as a win and 1.0× or more as a loss. Fitted on
+  each of the ten layers). Before the run, 0.8× or less had been set as a win and 1.0× or more as a loss.
+  Repeated on 2026-12-31 from a committed revision, after the selection rule was changed to score each seed once
+  (`indexerturned-20261231-020257-7ac8fc`): the same 0.510×, 0.533× and 1.046×, exact on all 1,920 rows. An outside
+  review had found that the seed's score was read twice while the count said once, which would have made the
+  modelled 0.507× a 0.553×; with one read the count is what the code does. Fitted on
   the searched document itself, which no deployment could do, it was still 1.010×. With the honest fit and the
   bytes of the rotation matrix left out of the count it was 1.001×.
 
@@ -370,6 +381,10 @@ passages that still need a native score with the leaders scored first, mean (p95
 
 Kernel time, top-1 against `F.linear` + `argmax` on the BF16 corpus (`retrieval-20261229-210839-7a8d40`):
 620.2 µs against 2,322.5 µs at batch 1 (3.74×) and 658.6 against 2,488.5 at batch 16 (3.78×).
+
+The kernel times in the rest of this section replayed 20 random batches per size, which at batch 1 is 20 of the
+1,024 queries. [Section 7](#retrieval-over-every-query) times every query: the means of the settings below held,
+except for the one-group setting at batch 1, which is 1.6 times slower over all queries than its sample.
 
 A rotated first pass (`tpc/head/turned.py`, `turned-20261229-220921-66300d`). The rotation is fitted to 2,428
 questions (their principal directions, then a fixed random mix inside each group of 128); the other 1,024 questions
@@ -530,6 +545,253 @@ during the vLLM step and started the function again; the records are those of th
 (`results/cloud/modal-l4-20261229-081605/`) failed in a new test, and the suite then held back the other ten steps,
 as it now should.
 
+## 7. After an outside review: the fixes, and the measurements repeated
+
+An outside review of 2026-12-30 found two inputs on which the search returned a wrong winner, weaknesses in the
+serving gate, and a sampling error in the retrieval timings. It disputed no recorded number, and its own rerun of
+the head on the 14,386 captured states found 0 pruning errors. This section has what was changed and what was
+measured again. Every run here is from a committed revision (`d9f7d4e` or `0504c1d`, no `-dirty`), on mains, with
+its gate first. [METHOD.md](METHOD.md), "Where the bounds hold" and "Four questions, four comparisons", has the
+reasoning.
+
+### The two wrong winners
+
+| Input | What went wrong | Fix | Test |
+|---|---|---|---|
+| Head rows of about 2⁻⁷⁶ with a query of 2⁶⁰ | The kernel computed the error norms of the rows in FP32, where they underflowed to zero. With no error to allow for, every block was ruled out and id 0 came back | Norms in FP64 and rounded up; a head whose largest row norm is below 2⁻⁴⁰ is refused; a row whose squared norm is outside 2⁻⁴⁰ to 2¹⁰⁰ takes the full scan and is counted; the block of the first pass's leader is always re-scored | `tests/test_numeric_domain.py`, and a new family in the adversarial suite |
+| Any index used inside `torch.autocast` | The first-pass matmul ran in BF16, so its rounding error was larger than the bound assumed. All four PyTorch searches dropped the winner | The bound arithmetic switches autocast off | The same file: four indexes, built and searched inside and outside autocast, on the CPU and the GPU |
+
+`ROUND`, `SLACK` and `BOUND_UP` were not changed. Both inputs are synthetic; the review states that they do not
+show that a recorded model run was wrong.
+
+After the fix, on the laptop:
+
+- The gate on captured states (`headcheck-20261230-225714-95c209`): 14,386 rows, 0 pruning errors, 0 invalid ids,
+  11.0 of 9,496 blocks re-scored on average (p50 2, p99 159, largest 4,114). The counts are those of before.
+- The adversarial suite (`headadv-20261230-225835-0b938a`): 191,161 rows, each one also run unpruned (the earlier
+  suite ran 124,052 of its 186,361 rows unpruned), 0 pruning errors, 0 invalid ids, 0 violations of the bound, all 7
+  weakened variants caught. A surviving variant now fails the suite. The new family scales weights and queries
+  together over 34 heads: 15 accepted and 19 refused, none refused inside the stated range, 4,800 rows with 0
+  errors, 4,115 of them sent to the full scan.
+- 98,304 rows of that suite put the leader at a BF16 rounding midpoint. The kernel's pruned and unpruned results
+  agree on all of them, and a cuBLAS matmul picks another token on 10,369. That is the difference between two
+  orders of summation, and the reason the serving gate below has three checks.
+
+### The serving gate
+
+A verify run now makes three comparisons, and the timed runs start only after it has passed:
+
+| Check | Compares | A failure means |
+|---|---|---|
+| A | Every token against vLLM's own head | Nothing: it is a reported count |
+| B | Every token that differed in A, re-scored on the CPU with the pinned tree of `tpc/arith.py` | The head did not return the pinned scorer's token |
+| C | Every row against the same kernel without pruning, inside the server, for the target and the draft head | Pruning changed the kernel's answer |
+
+The gate is not run, which is never a pass, when a run compared no rows or fewer rows than its head scored, and
+it fails when the head weights of the replay are not the ones the server scored with. A report says whether a
+series was gated and withholds the comparison of a series whose gate failed. Series recorded before 2026-12-31
+have checks A and B only; their reports say so.
+
+### The head at batch 1 to 128
+
+`headbench-20261230-225836-459f29` (laptop, captured Qwen3-4B states, clock not pinned; the gate of each batch size
+passed first). Median of the rounds, microseconds per call:
+
+| Batch | BF16 head | Two-pass | Against BF16 | Marlin FP8 | Marlin INT4 | Two-pass p50 / p95 / p99 | INT4: same token as BF16 |
+|---|---|---|---|---|---|---|---|
+| 1 | 1,466 | 433 | 3.39× | 717 | 385 | 426 / 471 / 488 | 50 of 50 |
+| 4 | 1,419 | 449 | 3.16× | 730 | 397 | 441 / 492 / 586 | 197 of 200 |
+| 8 | 1,438 | 480 | 3.00× | 745 | 410 | 467 / 554 / 605 | 395 of 400 |
+| 16 | 1,481 | 498 | 2.98× | 779 | 454 | 489 / 579 / 617 | 783 of 800 |
+| 17 | 1,932 | 911 | 2.12× | 793 | 613 | 870 / 1,140 / 1,303 | 838 of 850 |
+| 32 | 1,982 | 1,016 | 1.95× | 843 | 660 | 986 / 1,215 / 1,352 | 1,569 of 1,600 |
+| 33 | 1,976 | 1,433 | 1.38× | 943 | 823 | 1,406 / 1,569 / 1,900 | 1,629 of 1,650 |
+| 48 | 2,024 | 1,561 | 1.30× | 991 | 870 | 1,474 / 1,755 / 1,952 | 2,370 of 2,400 |
+| 49 | 2,031 | 2,009 | 1.01× | 1,172 | 1,039 | 1,895 / 2,152 / 2,492 | 2,417 of 2,450 |
+| 64 | 2,079 | 2,084 | 1.00× | 1,216 | 1,091 | 2,044 / 2,303 / 2,390 | 3,151 of 3,200 |
+| 128 | 2,332 | 4,168 | **0.56×** | 2,487 | 2,242 | 4,095 / 4,630 / 4,815 | 6,314 of 6,400 |
+
+- **The lead is gone between batch 49 and 64, and at batch 128 the two-pass head is 1.8 times slower than the BF16
+  head.** Up to batch 16 it is 3.0–3.4× faster, up to 32 about 2×, up to 48 about 1.3×.
+- The cause is the first pass, not the survivors. The kernel loads its INT4 copy once per 16 rows, and the time
+  steps up by 414, 418 and 448 µs at 17, 33 and 49 rows. A row re-scored 7.9 to 14.8 blocks on average at every
+  batch size.
+- From batch 17 on, both Marlin heads are faster than the two-pass head. They are approximate: the INT4 head picked
+  another token on 49 of 3,200 rows at batch 64.
+- This is one GPU and one model. A first pass that reads its copy once for more than 16 rows is not built
+  ([ROADMAP.md](ROADMAP.md), section 1).
+
+### Inside vLLM, held-out prompts, with the calibrated INT4 head
+
+The latency series of section 1 again: 128 held-out requests, 8 in flight, up to 256 tokens, three server runs per
+head in rotating order, clock not pinned (`e2e-20261230-233921-78cee4`). The verify run came first: 0 of 28,922
+tokens differ from vLLM's head, and pruning changed 0 of 28,922 kernel rows (`e2egate-20261230-234114-97374f`,
+GATE PASS). The INT4 head is the calibrated one this time.
+
+| Head | Time per output token, p50, three runs | Median against stock | KV cache, tokens |
+|---|---|---|---|
+| Stock | 17.043, 17.036, 17.037 ms | | 31,744 |
+| Two-pass | 16.083, 16.077, 16.071 ms | −5.6% | 30,208 |
+| Marlin INT4, calibrated (approximate) | 16.000, 16.001, 16.001 ms | −6.1% | 30,208 |
+| Plain BF16 through the plugin | 17.047, 17.047, 17.053 ms | +0.1% | 31,744 |
+
+- The −5.6% of the first series repeats.
+- **The calibrated INT4 head is 0.5% faster than the two-pass head** (16.001 against 16.077 ms; the runs do not
+  overlap). What the two-pass head offers against it is the BF16 head's token, not speed.
+- Both quantized heads leave 4.8% less memory for the KV cache. A workload limited by that memory was not measured.
+- Answers with identical text, of 384 pairs: stock against two-pass 250, stock against stock 243, stock against
+  the calibrated INT4 head 106. Batches form differently from run to run, so two runs of the same head differ too.
+
+### The accuracy series stopped at its gate: one token of 292,602 is not the tree scorer's
+
+The third serving series was to repeat the accuracy table of section 1 with three runs per head: all 1,119
+held-out questions, up to 512 tokens, stock, two-pass and the calibrated INT4 head (`e2e-20261231-004912-7cd35f`).
+Its verify runs come first, and **the gate of the two-pass head failed** (`e2egate-20261231-011439-46b961`), so no
+timed run was started and this series has no latency and no three-run accuracy.
+
+| Check, two-pass head, 292,602 rows | Result |
+|---|---|
+| A: tokens that differ from vLLM's own head | 3 |
+| B: of those, the token of the pinned tree scorer (`tpc/arith.py`) | 2 of 3: **GATE FAIL** |
+| C: rows where pruning changed the kernel's own answer | 0 of 292,602 |
+
+The failing row, from the gate's record:
+
+| | Two-pass head (token 44364) | vLLM's head (token 6865) |
+|---|---|---|
+| Score in FP64 | 39.12500378 | 38.88720763 |
+| Tree sum in FP32, before the rounding to BF16 | 39.125 | 38.88720703 |
+| Pinned tree score, BF16 | 39.0 | 39.0 |
+| vLLM's logit | 39.0 | 39.0 |
+
+- BF16 values are 0.25 apart here, and 39.125 is the midpoint between 39.0 and 39.25. The true score is just above
+  it. The tree's FP32 sum lands on the midpoint exactly and rounds to even, 39.0, which ties with the other token,
+  and the lower id wins. The kernel sums the same products in another order, stays just above the midpoint and
+  rounds to 39.25. In FP64 the kernel's token has the higher score.
+- So pruning did nothing wrong: the kernel returned what its own full scan returns, on every row. What failed is
+  the claim that the kernel returns the tree scorer's token. The outside review had predicted this from constructed
+  rows (159 of 2,048 rows placed at a midpoint); this is the first one seen on served text.
+- The check understates how often it happens. Check B replays only the tokens that differ from vLLM's head. A row
+  on which the kernel agrees with vLLM and the tree does not is never replayed.
+- What stands: every earlier serving gate passed under the same rule, on its own rows. What does not stand without
+  a decision: "the pinned scorer's token" as the description of the served head. The head kernel is exact against
+  its own full scan (BF16 products, FP32 sums in the kernel's order, one rounding to BF16, lower id on a tie); the
+  tree of `tpc/arith.py` is the reference of the PyTorch searches. Whether the serving gate keeps demanding the
+  tree's token is an open decision and was not changed here.
+- From the two verify runs, one run each: the two-pass head answered 1,026 of 1,119 correctly and the calibrated
+  INT4 head 1,018. The calibrated INT4 head differs from vLLM's head on 1,745 of 293,778 tokens (0.59%).
+
+### Speculative decoding with a draft-only arm
+
+The series of section 2 with a fourth arm, `two-pass-draft`: the two-pass head on the draft model only, vLLM's own
+head on the target. 512 held-out requests, up to 512 tokens, 8 in flight, three server runs per arm.
+
+| Time per output token, p50, three runs | Stock | Target head only | Draft head only | Both heads |
+|---|---|---|---|---|
+| Laptop (`e2e-20261230-235913-f18b4e`) | 9.690, 9.683, 9.691 ms | 9.503, 9.537, 9.536 ms | 9.388, 9.384, 9.386 ms | 9.203, 9.244, 9.214 ms |
+| Change of the median | | −1.6% | −3.1% | −4.9% |
+| Modal L40S (`e2e-20261231-065642-5d3d49`) | 6.578, 6.564, 6.574 ms | 6.434, 6.432, 6.430 ms | 6.324, 6.330, 6.337 ms | 6.200, 6.209, 6.201 ms |
+| Change of the median | | −2.2% | −3.7% | −5.7% |
+| Correct of 512, laptop | 476, 473, 481 | 478, 481, 479 | 478, 478, 480 | 480, 481, 478 |
+| Correct of 512, Modal | 476, 478, 479 | 477, 477, 477 | 476, 477, 477 | 476, 477, 476 |
+
+- The draft head is the larger share on its own, and the two effects nearly add up: −1.6% and −3.1% against −4.9%
+  together on the laptop, −2.2% and −3.7% against −5.7% on the L40S.
+- Gates, all PASS. Laptop: 1 of 156,492 verification tokens differs from vLLM's head with both heads and 1 of
+  155,904 with the target head only, each the pinned scorer's token; 0 of 119,989 draft tokens differ; pruning
+  changed 0 kernel rows on either head (`e2egate-20261231-000858-3308c4`, `e2egate-20261231-000901-93df4c`). Modal:
+  2 of 156,084 and 2 of 155,660, 0 of 119,625 draft tokens, 0 kernel rows (`e2egate-20261231-070515-5e0d2e`,
+  `e2egate-20261231-070517-f8b80e`).
+- On the laptop 2.40 of 3 draft tokens were accepted per verification, the same in all six runs that count it
+  (2.403 to 2.406). The Modal job ran the revision before that counter.
+
+**An approximate head on the draft model.** A draft token is only a proposal and the target checks every one, so
+the draft head does not need the exact token. The arm `marlin-int4-draft` puts vLLM's INT4 kernel (round to
+nearest) on the draft model's head and leaves the target's alone. Laptop, same setting, three runs per arm
+(`e2e-20261231-012911-468eaf`):
+
+| | Stock | Two-pass on the draft head | Marlin INT4 on the draft head |
+|---|---|---|---|
+| Time per output token, p50 | 9.656, 9.678, 9.684 ms | 9.367, 9.372, 9.381 ms | 9.376, 9.367, 9.400 ms |
+| Change of the median | | −3.2% | −3.1% |
+| Draft tokens accepted per verification, of 3 | | 2.404, 2.409, 2.401 | 2.391, 2.387, 2.386 |
+| Correct of 512 | 478, 478, 481 | 477, 476, 474 | 480, 479, 479 |
+
+- **The two draft heads cannot be told apart in time**: their runs overlap. The rule set before the run asked for
+  a lower time with runs that do not overlap, so the approximate head is not a win here, and it is not a loss.
+- The INT4 head proposed another token than vLLM's draft head on 3,924 of 119,832 draft rows (3.3%) in its verify
+  run; the two-pass head on 0 of 119,989. Acceptance fell from 2.40 to 2.39 draft tokens per verification. The
+  kernel time the INT4 head saves is cancelled by the proposals it loses.
+- So on this pair of models the exact head on the draft model costs nothing against the approximate one. It also
+  gains nothing in time; what it gives is a draft stream that equals vLLM's.
+
+### Retrieval over every query
+
+The earlier timings replayed 20 random batches per size, so at batch 1 they timed 20 of the 1,024 queries. For the
+rotated first pass with two groups those 20 queries re-scored 24.6 blocks on average against 95.7 over all queries
+(the review's count). Every timing below is a full pass over all 1,024 queries in a shuffled order, and each batch
+is also timed alone. The corpus is no longer rounded down to a multiple of the block size.
+
+Laptop, 1,048,576 passages × 768 (`turned-20261230-232626-b43bc3`, `retrieval-20261230-233737-3712c1`):
+
+| First pass | Batch 1, mean | p50 / p95 / p99 / slowest | Batch 16, mean | p50 / p95 / p99 / slowest | Blocks re-scored |
+|---|---|---|---|---|---|
+| BF16 matmul + argmax | 2,950.1 µs | 2,960 / 2,964 / 2,968 / 2,989 | 3,265.4 µs | 3,264 / 3,271 / 3,301 / 3,302 | |
+| Two-pass, 4 bits | 858.7 µs | 857 / 862 / 866 / 888 | 931.9 µs | 916 / 923 / 928 / 966 | 13.8 |
+| Rotated, query fit, 3 of 6 groups | 496.3 µs | 496 / 500 / 509 / 529 | 572.5 µs | 558 / 574 / 583 / 585 | 24.7 |
+| Rotated, query fit, 2 of 6 groups | 372.8 µs | 369 / 380 / 430 / 977 | 482.3 µs | 441 / 608 / 1,062 / 1,069 | 95.7 |
+| Rotated, corpus fit, 2 of 6 groups | 371.4 µs | 369 / 377 / 417 / 682 | 466.1 µs | 442 / 569 / 764 / 770 | 70.6 |
+| Rotated, query fit, 1 of 6 groups | 502.2 µs | 254 / 2,400 / 3,092 / 3,098 | **2,921.5 µs** | 3,324 / 4,367 / 4,538 / 4,557 | 6,008.0 |
+
+- The means of the settings that mattered hardly moved: 372.8 µs against 373.8 µs before for two groups, 858.7
+  against 862.2 for the 4-bit kernel. The speed-ups stand: 3.44× and 3.50× over the BF16 scan for the 4-bit kernel,
+  7.9× and 7.0× with two rotated groups.
+- **The one-group setting was badly understated at batch 1**: 502 µs over all queries against 307.5 µs in the
+  20-query sample. Its median query takes 254 µs and its slowest twentieth 2,400 µs or more.
+- The tail is new information. With two groups the slowest query takes 2.6 times the mean (977 µs), and at batch
+  16 the p99 batch takes 1,062 µs against a mean of 482. The corpus fit has the shorter tail.
+
+Against FAISS, blocking calls (`faiss-20261230-232029-2c7bfc` on the laptop, `faiss-20261231-070249-2b94e9` on a
+Modal L40S; both gates passed):
+
+| 1,048,576 passages × 768 | Laptop, batch 1 | Laptop, batch 16 | L40S, batch 1 | L40S, batch 16 |
+|---|---|---|---|---|
+| FAISS, FP32 storage | 5,919.1 µs | 6,638.6 µs | 4,594.5 µs | 5,344.2 µs |
+| FAISS, FP16 storage | 3,085.9 µs | 5,074.8 µs | 2,489.2 µs | 2,940.0 µs |
+| PyTorch BF16 matmul + argmax | 2,965.5 µs | 3,286.3 µs | 2,348.0 µs | 2,518.3 µs |
+| Two-pass, 4 bits | 872.4 µs | 937.2 µs | 645.6 µs | 687.8 µs |
+| Rotated (corpus fit), 2 of 6 groups | 385.1 µs | 480.8 µs | 293.4 µs | 353.9 µs |
+| Two-pass against the faster FAISS | 3.54× | 5.41× | 3.86× | 4.27× |
+| Rotated against the faster FAISS | 8.01× | 10.56× | 8.49× | 8.31× |
+| Slowest call, rotated / FAISS FP16 | 701 / 3,128 µs | 826 / 6,247 µs | 540 / 2,585 µs | 1,650 / 2,969 µs |
+
+- The ratios against FAISS are those of the sampled runs within a few percent (3.5× and 5.4×, 8.0× and 11.1× on
+  the laptop before).
+- The answer is still not FAISS's: on 28 of the 1,024 queries the kernels return a passage below the true best,
+  by 0.172% on average and 0.359% at most, and FAISS on none.
+- On the L40S the rotated kernel over all queries (`turned-20261231-070621-bf9fdd`) takes 268.2 µs at batch 1 and
+  325.7 µs at batch 16 with the corpus fit, against 619.3 and 657.6 µs for the 4-bit kernel. At 262,144 passages
+  (`faiss-20261231-070005-321573`): 184.0 µs two-pass and 83.9 µs rotated against 663.6 µs for FAISS with FP16
+  storage (3.61× and 7.91×).
+- A new order of the queries in every round, and the cost of building
+  (`turned-20261231-012129-a3d4b7`, `faiss-20261231-012526-3d0421`, laptop). The three rounds, each with its own
+  shuffle, agree within 0.2% at batch 1 and within 0.6% at batch 16 (two-pass 927.8, 928.9 and 933.6 µs; rotated
+  with the corpus fit 465.6, 466.0 and 465.9 µs), so which queries share a batch matters little. Against FAISS:
+  3.54× and 5.39× for the 4-bit kernel, 8.02× and 10.52× rotated.
+
+| Index, 1,048,576 passages (1,611 MB of BF16 rows) | Fit | Build | Extra storage | Paid back against FAISS FP16, batch 1 |
+|---|---|---|---|---|
+| FAISS, FP32 or FP16 storage | | 0.80 s, 0.86 s | none: the rows are the index | |
+| Two-pass, 4 bits | | 0.77 s | 448.8 MB (0.28×) | after 347 queries |
+| Rotated (corpus fit), 2 of 6 groups | 0.19 s | 6.74 s | 176.7 MB (0.11×) | after 2,563 queries |
+| Rotated (corpus fit), 3 of 6 groups | 0.19 s | 6.87 s | 245.9 MB (0.15×) | after 2,738 queries |
+
+  Builds were timed once. The kernels keep the BF16 rows and add their first-pass copy; FAISS keeps FP32 or FP16
+  rows and nothing else. The rotated index takes about 7 s to build, nine times the plain one.
+- One slip of the rerun: the first laptop run of the rotated kernel (`turned-20261230-231339-53ad57`) ended with an
+  out-of-memory error while it timed each query alone, after its gates and means were recorded. The per-call
+  timing now uses one CUDA graph; `turned-20261230-232626-b43bc3` is the complete run.
+
 ## Terms
 
 | Term | Meaning |
@@ -562,5 +824,8 @@ as it now should.
 - The indexer evidence is one model and three documents, as work counts and modelled bytes. Its native scorer is an
   FP64 reference, not the arithmetic of a serving backend.
 - Accuracy was measured with three runs per head on two data sets and one model.
+- The head kernel's guarantee holds inside a stated numeric range ([METHOD.md](METHOD.md), "Where the bounds
+  hold"). Outside it a row takes the full scan, and a head that is too small in scale is refused.
+- Above batch 48 the head kernel is not faster than the BF16 head on the laptop GPU, and at batch 128 it is slower.
 - Energy is the GPU's own power reading, not a wall meter, and on the laptop the GPU is always at its power cap.
 - Nothing here is claimed as new. Read [PRIOR_ART.md](PRIOR_ART.md) before citing or building on it.
