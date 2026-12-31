@@ -1,9 +1,12 @@
 """
 The retrieval kernels against FAISS's exact GPU search, on one GPU in one run. Two things are measured:
 
-  1. Whose answer? The kernels here are exact against the pinned scorer of tpc/arith.py on a BF16 copy of the embeddings: the
-     score is rounded to BF16 and the lower id wins a tie. FAISS's flat index scans the embeddings as they were stored, in FP32.
-     These are different answers. This run counts, per query, how often the pinned scorer's id is not the true nearest passage:
+  1. Whose answer? The reference of this run is the kernel's own full rescore, TwoPassHead(w)(x, prune=False), on a BF16 copy of
+     the embeddings: BF16 products summed in FP32, the score rounded to BF16, the lower id on a tie. The records and the output
+     call it "the pinned scorer". It is the same contract as the tree of tpc/arith.py with another order of summation, so the two
+     can differ where a score lies at a BF16 rounding midpoint (docs/METHOD.md, "Four questions, four comparisons"); the tree
+     is not run here. FAISS's flat index scans the embeddings as they were stored, in FP32.
+     These are different answers. This run counts, per query, how often the reference's id is not the true nearest passage:
        truth, stored     FP64 scan of the embeddings as the states file stores them, lowest id on an exact tie
        truth, BF16 copy  FP64 scan of the BF16 copies (isolates the rounding of the score from the rounding of the data)
      A states file of tpc.bench.embed_beir is already BF16: there the two scans are the same, and FAISS is given those BF16
@@ -18,7 +21,7 @@ The retrieval kernels against FAISS's exact GPU search, on one GPU in one run. T
      Rounds rotate the order. The CUDA-graph times of tpc.bench.turned exclude the copies and are lower.
 
 The gate: the two-pass kernel (tpc/head/kernel.py) and the turned kernels (tpc/head/turned.py: the first pass in rotated axes
-fitted to data) return the pinned scorer's id on every searched query through this same blocking path. A kernel whose gate
+fitted to data) return the id of that full rescore on every searched query through this same blocking path. A kernel whose gate
 fails is not timed. `turned-2e` stores the leading 2 groups of 128 fitted axes, with the dimensions inside each group mixed
 (the `e`); `-corpus` marks axes fitted to passages instead of queries. FAISS runs in its own process and environment: see
 tpc/bench/faiss_child.py for the command that builds it.
@@ -41,7 +44,7 @@ import time
 from pathlib import Path
 from statistics import median
 
-from tpc.bench.common import RESULTS, SAMPLING, Monitor, append, environment, gpu_lock, graph_of, order, passes, print_tails, run_id, tail
+from tpc.bench.common import RESULTS, SAMPLING, Monitor, append, built, environment, gpu_lock, graph_of, order, passes, print_builds, print_tails, run_id, tail
 
 OUT = RESULTS / "faiss_bench.jsonl"
 FAISS = ("faiss-fp32", "faiss-fp16")
@@ -87,7 +90,9 @@ def run(a) -> int:
         print(f"{rid}: {n} rows x {k}, stored as {common['stored_dtype']}; {len(x)} queries searched. {d['src']}")
 
         # ---- whose answer ----
-        plain = TwoPassHead(w, max_m=max(ms), block_n=a.block_n)
+        plain, t_plain = built(lambda: TwoPassHead(w, max_m=max(ms), block_n=a.block_n))
+        rows_bytes = n * k * 2                                         # the BF16 rows the kernels keep; FAISS keeps its own FP32 or FP16 rows instead
+        builds = [{"impl": "two-pass", "fit_s": None, "build_s": t_plain, "extra_bytes": plain.bytes_read}]
         want = torch.cat([plain(x[i:i + max(ms)].contiguous(), prune=False).long().clone() for i in range(0, len(x), max(ms))])
         t_stored, s_stored = truth(x0, w0)
         t_copy, _ = truth(xc, w)
@@ -114,7 +119,8 @@ def run(a) -> int:
         np.save(tmp / "queries.npy", x0.float().numpy())
         picks = {}
         for m in ms:
-            picks[f"m{m}"] = passes(len(x), m, m).numpy()                 # every query, hard ones included
+            for rnd in range(a.rounds):                                 # every query, hard ones included, in a new order every round
+                picks[f"m{m}r{rnd}"] = passes(len(x), m, 1000 * rnd + m).numpy()
         np.savez(tmp / "batches.npz", **picks)
         child = subprocess.Popen([a.faiss_python, str(Path(__file__).with_name("faiss_child.py")), str(tmp / "corpus.npy"), str(tmp / "queries.npy"),
                                   str(tmp / "batches.npz")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -133,6 +139,8 @@ def run(a) -> int:
                 raise RuntimeError(f"the FAISS process did not start (exit code {child.poll()}): is {a.faiss_python} the environment with faiss-gpu?")
             ready = json.loads(line)
             common.update({"faiss": ready["faiss"], "faiss_numpy": ready["numpy"]})
+            for name, s in (ready.get("build_s") or {}).items():       # FAISS's rows are its index: nothing on top of them
+                builds.append({"impl": name, "fit_s": None, "build_s": s, "extra_bytes": 0, "rows_bytes": n * k * (2 if name == "faiss-fp16" else 4)})
             fid = ask({"do": "ids", "m": max(ms)})
             for name in FAISS:
                 f = torch.tensor(fid[name], device="cuda")
@@ -145,10 +153,14 @@ def run(a) -> int:
             # ---- this package's kernels, through the blocking path ----
             heads = {"bf16": lambda q: torch.nn.functional.linear(q, w).float().argmax(-1), "two-pass": plain}
             sample = fit if a.fit == "queries" else w[torch.randperm(n, generator=torch.Generator().manual_seed(0))[:a.fit_rows].cuda()].float()
-            v = axes(sample, even=True).cuda()
+            v, t_fit = built(lambda: axes(sample, even=True).cuda())
             for s in [int(s) for s in a.stored.split(",") if s]:
                 if s <= k // GROUP:
-                    heads[f"turned-{s}e{'' if a.fit == 'queries' else '-corpus'}"] = TurnedHead(w, v, s, max_m=max(ms), block_n=a.block_n)
+                    name = f"turned-{s}e{'' if a.fit == 'queries' else '-corpus'}"
+                    heads[name], t_head = built(lambda: TurnedHead(w, v, s, max_m=max(ms), block_n=a.block_n))
+                    builds.append({"impl": name, "fit_s": t_fit, "build_s": t_head, "extra_bytes": heads[name].bytes_read + 2 * v.numel() * 4})
+            for b in builds:
+                append(OUT, {**common, "record": "build", "rows_bytes": rows_bytes, **b})
             go, ok, timed = {}, True, list(FAISS)
             for name, fn in heads.items():
                 bad = 0
@@ -178,11 +190,12 @@ def run(a) -> int:
             # ---- time and power ----
             with Monitor() as mon:
                 for m in ms:
-                    qs = [xc[torch.from_numpy(b)].contiguous() for b in picks[f"m{m}"]]
+                    spread = {}
                     for rnd in range(a.rounds):
+                        qs = [xc[torch.from_numpy(b)].contiguous() for b in picks[f"m{m}r{rnd}"]]
                         for impl in order(tuple(timed), rnd):
                             if impl in FAISS:
-                                r = ask({"do": "time", "impl": impl, "m": m, "warm": 1.0, "seconds": a.seconds})
+                                r = ask({"do": "time", "impl": impl, "m": m, "round": rnd, "warm": 1.0, "seconds": a.seconds})
                                 calls, t0, t1, each = r["calls"], r["t0"], r["t1"], r["each_us"]
                             else:
                                 for seconds in (1.0, a.seconds):
@@ -195,10 +208,11 @@ def run(a) -> int:
                                         calls += len(qs)
                                     t1 = time.monotonic()
                             append(OUT, {**common, "record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6,
-                                         "batches": len(qs), "sampling": SAMPLING, **mon.summary(t0, t1)})
-                            if rnd == a.rounds - 1:                   # the spread over the batches, host clock, last round
-                                append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(qs), "sampling": SAMPLING,
-                                             "tail_iters": len(each) // len(qs), **tail(each)})
+                                         "batches": len(qs), "sampling": SAMPLING, "order_seed": 1000 * rnd + m, **mon.summary(t0, t1)})
+                            spread.setdefault(impl, []).extend(each)
+                    for impl, each in spread.items():                 # the spread over the batches of every round's order, host clock
+                        append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(qs), "orders": a.rounds, "sampling": SAMPLING,
+                                     "tail_iters": len(each) // len(qs), **tail(each)})
         finally:
             try:
                 child.stdin.write(json.dumps({"do": "quit"}) + "\n")
@@ -246,7 +260,14 @@ def report(rid: str | None) -> None:
     print_tails(recs)
     if kern and not kern[0].get("sampling"):
         print("  timed on 20 random batches per size (a record made before 2026-12-30): at batch 1 that is 20 of the queries")
-    print(f"gate: {ids['gate']} (the two-pass and turned kernels against the pinned scorer, through the blocking path)")
+    one = {}
+    for r in kern:
+        if r["m"] == 1:
+            one.setdefault(r["impl"], []).append(r["us_per_call"])
+    if one:
+        base = min(median(one[f]) for f in FAISS)
+        print_builds(recs, "the faster FAISS", {i: base - median(v) for i, v in one.items() if i not in FAISS})
+    print(f"gate: {ids['gate']} (the two-pass and turned kernels against the kernel's full rescore, through the blocking path)")
 
 
 def main() -> None:

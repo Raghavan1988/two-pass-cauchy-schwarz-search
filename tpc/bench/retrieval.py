@@ -73,7 +73,9 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int =
     fns = {"bf16": lambda v: torch.nn.functional.linear(v, w).float().argmax(-1), "two-pass": head}
     out, bad = [], 0
     for m in ms:
-        xs = [x[b.to(x.device)].contiguous() for b in passes(len(x), m, m)]                  # every query, hard ones included
+        # every query, hard ones included, in a new order every round: at batch 16 the order decides which queries share a call
+        orders = [[x[b.to(x.device)].contiguous() for b in passes(len(x), m, 1000 * rnd + m)] for rnd in range(rounds)]
+        xs = orders[0]
         errors, blocks = 0, []
         for v in xs:                                                    # the gate of this batch size, before anything is timed
             full = head(v, prune=False).clone()
@@ -83,19 +85,21 @@ def kernel(corpus, q, ms: list[int], rounds: int, seconds: float, block_n: int =
         print(f"kernel, batch {m}: GATE {'FAIL' if errors else 'PASS'} ({errors} prune errors on {len(xs)} batches)", flush=True)
         if errors:
             continue                                                    # a setting whose gate fails is not timed
-        graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), len(xs)) for i in fns}
-        for rnd in range(rounds):
+        for rnd, xs in enumerate(orders):
+            graphs = {i: graph_of(lambda j, f=fns[i], xs=xs: f(xs[j]), len(xs)) for i in fns}
             for impl in order(tuple(fns), rnd):
                 with Monitor() as mon:
                     drive(graphs[impl], len(xs), 1.0)
                     calls, t0, t1 = drive(graphs[impl], len(xs), seconds)
                 out.append({"record": "kernel", "m": m, "round": rnd, "impl": impl, "prune_errors": errors, "us_per_call": (t1 - t0) / calls * 1e6,
                             "kernel_rows": len(w), "rescored_blocks_mean": blocks, "blocks_per_row": len(w) // SUB, "block_n": block_n,
-                            "batches": len(xs), "sampling": SAMPLING, "corpus_rows": len(corpus), "rows_searched": real, **mon.summary(t0, t1)})
-        del graphs
-        for impl, f in fns.items():                                     # the spread over the batches: each one timed alone
-            out.append({"record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING, "kernel_rows": len(w),
-                        **tail(each_input(f, xs, 3))})
+                            "batches": len(xs), "sampling": SAMPLING, "order_seed": 1000 * rnd + m, "corpus_rows": len(corpus), "rows_searched": real,
+                            **mon.summary(t0, t1)})
+            del graphs
+        every = [v for xs in orders for v in xs]
+        for impl, f in fns.items():                                     # the spread over the batches of every order: each one timed alone
+            out.append({"record": "tail", "m": m, "impl": impl, "batches": len(every), "orders": len(orders), "tail_iters": 1, "sampling": SAMPLING,
+                        "kernel_rows": len(w), **tail(each_input(f, every, 1))})
     return out, bad
 
 

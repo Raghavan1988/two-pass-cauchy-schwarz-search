@@ -290,6 +290,37 @@ def each_input(fn, xs: list, iters: int) -> list[float]:
     return out
 
 
+def built(make):
+    """make() with the GPU drained before and after: (what it returned, seconds). For the build cost of an index."""
+    import torch
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    out = make()
+    torch.cuda.synchronize()
+    return out, time.perf_counter() - t0
+
+
+def print_builds(recs: list[dict], base: str, saved_us: dict) -> None:
+    """
+    The build table of a retrieval report. `saved_us[impl]` is the time a query saves against `base` at batch 1; the build is
+    paid back after build seconds / that. Builds are timed once, on a warm process, and include the copy to the GPU where the
+    implementation makes one.
+    """
+    rows = [r for r in recs if r.get("record") == "build"]
+    if not rows:
+        return
+    print(f"build, timed once: seconds to fit the axes and to make the index, the bytes it adds to the stored rows, and the queries after which "
+          f"it has paid for itself against {base} at batch 1")
+    print(f"          {'':<19}{'fit s':>8}{'build s':>9}{'extra MB':>10}{'of the rows':>13}{'paid back after':>17}")
+    for r in rows:
+        s = saved_us.get(r["impl"])
+        total = (r.get("fit_s") or 0.0) + r["build_s"]
+        back = f"{total * 1e6 / s:>10,.0f} queries" if s and s > 0 else f"{'never' if s is not None else '':>17}"
+        print(f"          {r['impl']:<19}" + (f"{r['fit_s']:>8.2f}" if r.get("fit_s") is not None else f"{'':>8}") + f"{r['build_s']:>9.2f}"
+              f"{r['extra_bytes'] / 1e6:>10.1f}{r['extra_bytes'] / r['rows_bytes']:>12.2f}x{back:>17}")
+
+
 SAMPLING = "every query once per pass, shuffled; the last batch is filled from the start of the same order"
 
 

@@ -292,3 +292,11 @@ def test_a_copy_of_the_last_row_never_wins():
     got = head(x).long().clone()
     assert int(got.max()) < real and got[:5].tolist() == [70, 71, 72, 73, 74]
     assert torch.equal(got, head(x, prune=False).long())
+
+
+def test_every_round_times_every_query_in_an_order_of_its_own():
+    from tpc.bench.common import passes
+
+    a, b = passes(1024, 16, 16), passes(1024, 16, 1016)
+    assert not torch.equal(a, b)
+    assert torch.equal(a.flatten().sort().values, b.flatten().sort().values)

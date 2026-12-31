@@ -28,7 +28,7 @@ import argparse
 import json
 from statistics import median
 
-from tpc.bench.common import (RESULTS, SAMPLING, Monitor, append, drive, each_input, environment, gpu_lock, graph_of, order, passes, print_tails,
+from tpc.bench.common import (RESULTS, built, print_builds, SAMPLING, Monitor, append, drive, each_input, environment, gpu_lock, graph_of, order, passes, print_tails,
                               run_id, tail)
 
 OUT = RESULTS / "turned_bench.jsonl"
@@ -58,7 +58,9 @@ def run(a) -> int:
                   "rows_searched": real, "corpus_rows": available,
                   "k": k, "groups": g, "block_n": a.block_n, **environment()}
         print(f"{rid}: {n} rows x {k} BF16, {g} groups of {GROUP}; axes fitted on {len(fit)} queries, {len(x)} other queries searched. {d['src']}")
-        plain = TwoPassHead(w, max_m=max(ms), block_n=a.block_n)
+        plain, t_plain = built(lambda: TwoPassHead(w, max_m=max(ms), block_n=a.block_n))
+        rows_bytes = n * k * 2                                         # the BF16 rows every implementation here keeps
+        append(OUT, {**common, "record": "build", "impl": "two-pass", "fit_s": None, "build_s": t_plain, "extra_bytes": plain.bytes_read, "rows_bytes": rows_bytes})
         want = torch.cat([plain(x[i:i + max(ms)].contiguous(), prune=False).long().clone() for i in range(0, len(x), max(ms))])
         matmul = torch.cat([torch.nn.functional.linear(x[i:i + 64], w).float().argmax(-1) for i in range(0, len(x), 64)])
         print(f"reference: the full rescore. The BF16 matmul's argmax differs from it on {int((matmul != want).sum())} of {len(x)} queries (a number, not a gate)")
@@ -70,11 +72,14 @@ def run(a) -> int:
             common["corpus_fit_rows"] = len(pick)
         for src, sample in fits.items():
             for even in {"both": (False, True), "yes": (True,), "no": (False,)}[a.mix]:
-                v = axes(sample, even=even).cuda()
+                v, t_fit = built(lambda: axes(sample, even=even).cuda())
                 for stored in [int(s) for s in a.stored.split(",")]:
                     if stored <= g:
                         name = f"turned-{stored}{'e' if even else ''}{'' if src == 'queries' else '-corpus'}"
-                        heads[name] = (TurnedHead(w, v, stored, max_m=max(ms), block_n=a.block_n), stored, even, src)
+                        head, t_head = built(lambda: TurnedHead(w, v, stored, max_m=max(ms), block_n=a.block_n))
+                        heads[name] = (head, stored, even, src)
+                        append(OUT, {**common, "record": "build", "impl": name, "fit_s": t_fit, "build_s": t_head, "rows_bytes": rows_bytes,
+                                     "extra_bytes": head.bytes_read + 2 * v.numel() * 4})          # the first-pass copy, the axes and their absolute values
         print(f"{'first pass':<19}{'stored':>7}{'mixed':>6}{'MB read':>9}{'ratio':>7}   " + "   ".join(f"batch {m}: gate, blocks mean / p95 / max" for m in ms))
         timed = []
         for name, (head, stored, even, src) in heads.items():
@@ -100,19 +105,21 @@ def run(a) -> int:
             print(f"{name:<19}{stored:>7}{'' if even is None else 'yes' if even else 'no':>6}{head.bytes_read / 1e6:>9.1f}{rec['bytes_ratio']:>7.2f}   " + "   ".join(cells), flush=True)
         fns = {"bf16": lambda q: torch.nn.functional.linear(q, w).float().argmax(-1), **{name: heads[name][0] for name in timed}}
         for m in ms:
-            xs = [x[b.to(x.device)].contiguous() for b in passes(len(x), m, m)]              # every query, hard ones included
-            graphs = {i: graph_of(lambda j, f=fns[i]: f(xs[j]), len(xs)) for i in fns}
-            for rnd in range(a.rounds):
+            # every query, hard ones included, and a new shuffle every round: at batch 16 the order decides which queries share a call
+            orders = [[x[b.to(x.device)].contiguous() for b in passes(len(x), m, 1000 * rnd + m)] for rnd in range(a.rounds)]
+            for rnd, xs in enumerate(orders):
+                graphs = {i: graph_of(lambda j, f=fns[i], xs=xs: f(xs[j]), len(xs)) for i in fns}
                 for impl in order(tuple(fns), rnd):
                     with Monitor() as mon:
                         drive(graphs[impl], len(xs), 1.0)
                         calls, t0, t1 = drive(graphs[impl], len(xs), a.seconds)
                     append(OUT, {**common, "record": "kernel", "m": m, "round": rnd, "impl": impl, "us_per_call": (t1 - t0) / calls * 1e6,
-                                 "batches": len(xs), "sampling": SAMPLING, **mon.summary(t0, t1)})
-            del graphs
-            for impl, f in fns.items():                               # the spread over the batches: each one timed alone
-                append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(xs), "tail_iters": 3, "sampling": SAMPLING,
-                             **tail(each_input(f, xs, 3))})
+                                 "batches": len(xs), "sampling": SAMPLING, "order_seed": 1000 * rnd + m, **mon.summary(t0, t1)})
+                del graphs
+            every = [q for xs in orders for q in xs]
+            for impl, f in fns.items():                               # the spread over the batches of every order: each one timed alone
+                append(OUT, {**common, "record": "tail", "m": m, "impl": impl, "batches": len(every), "orders": len(orders), "tail_iters": 1,
+                             "sampling": SAMPLING, **tail(each_input(f, every, 1))})
     report(rid)
     print("GATE PASS" if ok else "GATE FAIL (a setting whose gate failed was not timed)")
     return int(not ok)
@@ -148,6 +155,12 @@ def report(rid: str | None) -> None:
     print_tails(recs)
     if kern and not kern[0].get("sampling"):
         print("  timed on 20 random batches per size (a record made before 2026-12-30): at batch 1 that is 20 of the queries")
+    one = {}
+    for r in kern:
+        if r["m"] == 1:
+            one.setdefault(r["impl"], []).append(r["us_per_call"])
+    if "bf16" in one:
+        print_builds(recs, "the BF16 matmul", {i: median(one["bf16"]) - median(v) for i, v in one.items()})
     bad = [i for i, r in work.items() if r["gate"] != "PASS"]
     print("gate: every timed setting returned the id of the full rescore on every searched query" + (f"; NOT TIMED, gate failed: {bad}" if bad else ""))
 
