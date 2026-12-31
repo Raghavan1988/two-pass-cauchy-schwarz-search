@@ -1,0 +1,22 @@
+{
+ "power_check": {
+  "exit_code": 0,
+  "seconds": 302.6,
+  "command": "python -m tpc.bench.power_check run"
+ },
+ "faiss_262144": {
+  "exit_code": 0,
+  "seconds": 164.7,
+  "command": "python -m tpc.bench.faiss_cmp run --cache /work/emb_beir_nq_1048576/states.pt --stored 2,3 --fit corpus --faiss-python /opt/faiss/bin/python --tmp /tmp/faiss_tmp --rows 262144 --block-n 64"
+ },
+ "faiss_1048576": {
+  "exit_code": 0,
+  "seconds": 211.9,
+  "command": "python -m tpc.bench.faiss_cmp run --cache /work/emb_beir_nq_1048576/states.pt --stored 2,3 --fit corpus --faiss-python /opt/faiss/bin/python --tmp /tmp/faiss_tmp --block-n 256"
+ },
+ "turned_fit": {
+  "exit_code": 0,
+  "seconds": 650.6,
+  "command": "python -m tpc.bench.turned run --cache /work/emb_beir_nq_1048576/states.pt --block-n 256 --stored 1,2,3,4 --fit both"
+ }
+}

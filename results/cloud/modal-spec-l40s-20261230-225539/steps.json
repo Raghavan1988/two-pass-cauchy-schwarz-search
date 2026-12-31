@@ -1,0 +1,17 @@
+{
+ "states": {
+  "exit_code": 0,
+  "seconds": 37.4,
+  "command": "python -m tpc.bench.states --model Qwen/Qwen3-4B --out cache/states_qwen3-4b.pt"
+ },
+ "head_check": {
+  "exit_code": 0,
+  "seconds": 19.7,
+  "command": "python -m tpc.bench.head_check --cache cache/states_qwen3-4b.pt"
+ },
+ "spec": {
+  "exit_code": 0,
+  "seconds": 2499.0,
+  "command": "python -m tpc.e2e.run run --model Qwen/Qwen3-4B --trace traces/gsm8k_heldout.jsonl --requests 512 --max-tokens 512 --rounds 3 --arms stock,two-pass-target,two-pass-draft,two-pass --verify-arms two-pass,two-pass-target --cache cache/states_qwen3-4b.pt --serve-args --speculative-config {\"method\":\"draft_model\",\"model\":\"Qwen/Qwen3-0.6B\",\"num_speculative_tokens\":3}"
+ }
+}

@@ -1,0 +1,102 @@
+turned-20261231-070621-bf9fdd: 1048576 rows x 768 BF16, 6 groups of 128; axes fitted on 2428 queries, 1024 other queries searched. sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1048576 passages, 1024 test and 2428 fit questions, max 256 tokens
+reference: the full rescore. The BF16 matmul's argmax differs from it on 0 of 1024 queries (a number, not a gate)
+first pass          stored mixed  MB read  ratio   batch 1: gate, blocks mean / p95 / max   batch 16: gate, blocks mean / p95 / max
+two-pass                 6          448.8   1.00    PASS      13.8 /      47 /     218    PASS      13.8 /      47 /     218
+turned-1                 1    no    102.8   0.23    PASS    6224.7 /   49086 /   65536    PASS    6224.7 /   49086 /   65536
+turned-2                 2    no    172.0   0.38    PASS     137.3 /     343 /   20908    PASS     137.3 /     343 /   20908
+turned-3                 3    no    241.2   0.54    PASS      35.1 /     116 /    1669    PASS      35.1 /     116 /    1669
+turned-4                 4    no    310.4   0.69    PASS      23.8 /      84 /     719    PASS      23.8 /      84 /     719
+turned-1e                1   yes    102.8   0.23    PASS    6007.9 /   49332 /   65536    PASS    6007.9 /   49332 /   65536
+turned-2e                2   yes    172.0   0.38    PASS      95.7 /     234 /   13618    PASS      95.7 /     234 /   13618
+turned-3e                3   yes    241.2   0.54    PASS      24.7 /      87 /     698    PASS      24.7 /      87 /     698
+turned-4e                4   yes    310.4   0.69    PASS      16.8 /      58 /     386    PASS      16.8 /      58 /     386
+turned-1-corpus          1    no    102.8   0.23    PASS    5546.7 /   42611 /   65536    PASS    5546.7 /   42611 /   65536
+turned-2-corpus          2    no    172.0   0.38    PASS     117.3 /     315 /   12836    PASS     117.3 /     315 /   12836
+turned-3-corpus          3    no    241.2   0.54    PASS      34.8 /     124 /    2269    PASS      34.8 /     124 /    2269
+turned-4-corpus          4    no    310.4   0.69    PASS      24.0 /      88 /     642    PASS      24.0 /      88 /     642
+turned-1e-corpus         1   yes    102.8   0.23    PASS    4912.7 /   43133 /   65536    PASS    4912.7 /   43133 /   65536
+turned-2e-corpus         2   yes    172.0   0.38    PASS      70.6 /     194 /    7025    PASS      70.6 /     194 /    7025
+turned-3e-corpus         3   yes    241.2   0.54    PASS      20.9 /      73 /     462    PASS      20.9 /      73 /     462
+turned-4e-corpus         4   yes    310.4   0.69    PASS      15.3 /      53 /     278    PASS      15.3 /      53 /     278
+
+turned-20261231-070621-bf9fdd  NVIDIA L40S  1048576 rows x 768  captured: sentence-transformers/all-mpnet-base-v2 (half precision) on BeIR/nq: 1
+median of the rounds: microseconds per call, GPU watts sampled in the timed window, and their product in millijoules per call (the GPU alone)
+batch 1: first pass                us  vs BF16 matmul  vs two-pass, 4 bits   watts  mJ per call  bytes read  blocks re-scored
+          bf16                  2322.0           1.00x                0.27x   290.5       674.58
+          two-pass               619.3           3.75x                1.00x   291.5       180.53       1.00x              13.8
+          turned-1               362.7           6.40x                1.71x   258.1        93.59       0.23x            6224.7
+          turned-2               270.3           8.59x                2.29x   274.9        74.32       0.38x             137.3
+          turned-3               360.8           6.44x                1.72x   281.8       101.66       0.54x              35.1
+          turned-4               453.1           5.12x                1.37x   285.0       129.14       0.69x              23.8
+          turned-1e              351.6           6.60x                1.76x   258.4        90.85       0.23x            6007.9
+          turned-2e              269.1           8.63x                2.30x   275.2        74.05       0.38x              95.7
+          turned-3e              360.6           6.44x                1.72x   282.1       101.74       0.54x              24.7
+          turned-4e              452.7           5.13x                1.37x   285.6       129.28       0.69x              16.8
+          turned-1-corpus        343.8           6.75x                1.80x   259.0        89.03       0.23x            5546.7
+          turned-2-corpus        269.4           8.62x                2.30x   275.8        74.32       0.38x             117.3
+          turned-3-corpus        360.8           6.43x                1.72x   279.3       100.80       0.54x              34.8
+          turned-4-corpus        453.2           5.12x                1.37x   280.6       127.14       0.69x              24.0
+          turned-1e-corpus       312.6           7.43x                1.98x   258.8        80.90       0.23x            4912.7
+          turned-2e-corpus       268.2           8.66x                2.31x   275.2        73.81       0.38x              70.6
+          turned-3e-corpus       360.3           6.44x                1.72x   278.0       100.17       0.54x              20.9
+          turned-4e-corpus       452.7           5.13x                1.37x   281.0       127.19       0.69x              15.3
+batch 16: first pass                us  vs BF16 matmul  vs two-pass, 4 bits   watts  mJ per call  bytes read  blocks re-scored
+          bf16                  2486.7           1.00x                0.26x   278.2       691.70
+          two-pass               657.6           3.78x                1.00x   308.9       203.13       1.00x              13.8
+          turned-1              2452.9           1.01x                0.27x   278.5       683.17       0.23x            6224.7
+          turned-2               362.4           6.86x                1.81x   289.0       104.73       0.38x             137.3
+          turned-3               403.3           6.17x                1.63x   301.6       121.61       0.54x              35.1
+          turned-4               492.1           5.05x                1.34x   305.2       150.21       0.69x              23.8
+          turned-1e             2349.5           1.06x                0.28x   279.4       656.39       0.23x            6007.9
+          turned-2e              339.3           7.33x                1.94x   292.0        99.08       0.38x              95.7
+          turned-3e              399.0           6.23x                1.65x   302.6       120.73       0.54x              24.7
+          turned-4e              489.4           5.08x                1.34x   305.7       149.60       0.69x              16.8
+          turned-1-corpus       2364.2           1.05x                0.28x   275.1       650.36       0.23x            5546.7
+          turned-2-corpus        350.7           7.09x                1.88x   290.9       102.02       0.38x             117.3
+          turned-3-corpus        403.0           6.17x                1.63x   300.8       121.24       0.54x              34.8
+          turned-4-corpus        492.3           5.05x                1.34x   301.6       148.46       0.69x              24.0
+          turned-1e-corpus      2152.4           1.16x                0.31x   271.7       584.82       0.23x            4912.7
+          turned-2e-corpus       325.7           7.64x                2.02x   293.3        95.53       0.38x              70.6
+          turned-3e-corpus       396.6           6.27x                1.66x   298.6       118.44       0.54x              20.9
+          turned-4e-corpus       489.5           5.08x                1.34x   301.6       147.61       0.69x              15.3
+each batch timed alone (microseconds per call over every batch of a pass; the mean above is the figure to compare):
+batch 1:                         mean      p50      p95      p99       max  batches
+          bf16                  2344.5   2345.0   2352.1   2354.2    2358.2     1024
+          two-pass               627.3    626.7    630.8    633.9     644.1     1024
+          turned-1               374.3    191.5   1863.7   2451.4    2498.6     1024
+          turned-2               279.0    274.3    288.8    376.8    1000.4     1024
+          turned-3               372.3    368.6    382.0    389.1     435.2     1024
+          turned-4               464.1    460.8    473.1    477.2     497.7     1024
+          turned-1e              360.8    183.3   1859.6   2476.0    2499.6     1024
+          turned-2e              279.9    275.5    289.8    328.7     751.6     1024
+          turned-3e              369.2    366.6    376.8    382.0     400.4     1024
+          turned-4e              461.1    458.8    468.0    471.0     499.7     1024
+          turned-1-corpus        352.3    187.4   1615.9   2457.6    2494.5     1024
+          turned-2-corpus        280.1    275.5    289.8    369.7     727.0     1024
+          turned-3-corpus        371.6    368.6    379.9    388.1     455.7     1024
+          turned-4-corpus        461.9    459.8    469.0    473.1     499.7     1024
+          turned-1e-corpus       321.4    181.2   1626.1   2448.4    2497.5     1024
+          turned-2e-corpus       279.2    275.5    287.7    319.5     527.4     1024
+          turned-3e-corpus       371.0    367.6    379.9    383.0     395.3     1024
+          turned-4e-corpus       463.4    459.8    472.1    474.1     495.6     1024
+batch 16:                         mean      p50      p95      p99       max  batches
+          bf16                  2490.8   2490.4   2495.5   2496.5    2496.5       64
+          two-pass               662.2    661.5    666.6    668.7     676.9       64
+          turned-1              2468.0   2663.4   3760.1   3936.3    4396.0       64
+          turned-2               370.6    332.8    541.7   1069.0    1082.4       64
+          turned-3               412.6    409.6    437.2    478.2     491.5       64
+          turned-4               499.3    495.6    512.9    524.3     532.5       64
+          turned-1e             2357.8   2620.4   3623.9   3713.0    3759.1       64
+          turned-2e              345.7    320.5    454.7    802.8     813.0       64
+          turned-3e              405.2    402.4    421.9    432.1     435.2       64
+          turned-4e              496.2    493.6    505.9    508.9     515.1       64
+          turned-1-corpus       2374.2   2707.5   3704.8   3840.0    3853.3       64
+          turned-2-corpus        360.5    331.8    471.0    810.0     826.4       64
+          turned-3-corpus        410.5    408.6    431.1    492.5     503.8       64
+          turned-4-corpus        499.8    497.7    515.1    519.2     529.4       64
+          turned-1e-corpus      2162.0   2396.2   3703.8   3832.8    3853.3       64
+          turned-2e-corpus       332.4    315.4    411.6    571.4     581.6       64
+          turned-3e-corpus       403.3    400.4    414.7    420.9     426.0       64
+          turned-4e-corpus       496.9    494.6    505.8    507.9     515.1       64
+gate: every timed setting returned the id of the full rescore on every searched query
+GATE PASS

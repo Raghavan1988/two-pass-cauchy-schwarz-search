@@ -1,0 +1,34 @@
+load  two reads          counter read     2 times  sampled  260.88 W  counter  260.37 W
+load  counter at 10 Hz   counter read   178 times  sampled  264.12 W  counter  265.15 W
+load  two reads          counter read     2 times  sampled  267.88 W  counter  267.29 W
+load  counter at 100 Hz  counter read   877 times  sampled  270.21 W  counter  269.65 W
+load  two reads          counter read     2 times  sampled  269.84 W  counter  269.60 W
+load  power at 100 Hz    counter read     2 times  sampled  270.78 W  counter  270.16 W
+load  two reads          counter read     2 times  sampled  271.07 W  counter  270.47 W
+idle  two reads          counter read     2 times  sampled   79.90 W  counter   78.83 W
+idle  counter at 10 Hz   counter read   194 times  sampled   78.63 W  counter   77.86 W
+idle  two reads          counter read     2 times  sampled   78.18 W  counter   77.24 W
+idle  counter at 100 Hz  counter read  1428 times  sampled   80.88 W  counter   79.98 W
+idle  two reads          counter read     2 times  sampled   77.91 W  counter   76.73 W
+idle  power at 100 Hz    counter read     2 times  sampled   77.45 W  counter   76.52 W
+idle  two reads          counter read     2 times  sampled   77.38 W  counter   76.76 W
+
+powercheck-20261231-065502-3ef3a4  NVIDIA L40S  driver 620.70.10  windows of 20 s  (synthetic load)
+state window              counter reads  sampled W  counter W  counter / sampled
+load  two reads                       2     260.88     260.37              0.998
+load  counter at 10 Hz              178     264.12     265.15              1.004
+load  two reads                       2     267.88     267.29              0.998
+load  counter at 100 Hz             877     270.21     269.65              0.998
+load  two reads                       2     269.84     269.60              0.999
+load  power at 100 Hz                 2     270.78     270.16              0.998
+load  two reads                       2     271.07     270.47              0.998
+idle  two reads                       2      79.90      78.83              0.987
+idle  counter at 10 Hz              194      78.63      77.86              0.990
+idle  two reads                       2      78.18      77.24              0.988
+idle  counter at 100 Hz            1428      80.88      79.98              0.989
+idle  two reads                       2      77.91      76.73              0.985
+idle  power at 100 Hz                 2      77.45      76.52              0.988
+idle  two reads                       2      77.38      76.76              0.992
+under load, counter read twice per window: it differs from the sampled power by at most 0.23% (5 windows)
+under load, counter read often: it reports 1.00x to 1.00x the sampled power
+METER AGREES: sampled power against the energy counter read twice, under load, limit 2%

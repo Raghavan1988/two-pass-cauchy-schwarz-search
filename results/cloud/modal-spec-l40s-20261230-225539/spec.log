@@ -1,0 +1,60 @@
+e2e-two-pass-verify-20261231-065642-df30af valid  TTFT p50 102.3 ms  TPOT p50 9.575 ms  step n/a ms  789 tok/s  KV 106496  head rows 156084 of 132506 tokens, fallbacks 0  correct 478/512  verify: 2 of 156084 compared tokens differ  pruned against the full kernel: 0 of 156084 rows differ  draft steps 5044, rows 156083, draft head True, draft tokens that differ 0 of 119625, acceptance-rule mismatches 0
+e2e-two-pass-target-verify-20261231-070126-22f843 valid  TTFT p50 93.8 ms  TPOT p50 8.803 ms  step n/a ms  857 tok/s  KV 107008  head rows 155660 of 132220 tokens, fallbacks 0  correct 475/512  verify: 2 of 155660 compared tokens differ  pruned against the full kernel: 0 of 155660 rows differ  draft steps 5029, rows 155658, draft head False, draft tokens that differ None of None, acceptance-rule mismatches 0
+case 0: two-pass 78256, vLLM 757, pinned scorer 78256, FP64 78256 | before rounding 42.875057 against 42.627071 | pinned 43 against 42.75 | vLLM's logits 42.75 against 42.75
+case 1: two-pass 3654, vLLM 5458, pinned scorer 3654, FP64 5458 | before rounding 18.437548 against 18.501003 | pinned 18.5 against 18.5 | vLLM's logits 18.375 against 18.5
+e2egate-20261231-070515-5e0d2e: check A (a number, not a gate): 2 of 156084 compared tokens differ from vLLM's own head (0.0013%)
+e2egate-20261231-070515-5e0d2e: check B: GATE PASS: the head equals the pinned native scorer in 2 of 2 replayed cases; all 2 differing tokens were saved; pruning changed the kernel's token in 0 of 156084 rows [two-pass, e2e-two-pass-verify-20261231-065642-df30af]
+case 0: two-pass-target 1447, vLLM 382, pinned scorer 1447, FP64 1447 | before rounding 34.625038 against 34.426060 | pinned 34.75 against 34.5 | vLLM's logits 34.5 against 34.5
+case 1: two-pass-target 323, vLLM 7794, pinned scorer 323, FP64 7794 | before rounding 39.625122 against 39.647438 | pinned 39.75 against 39.75 | vLLM's logits 39.5 against 39.75
+e2egate-20261231-070517-f8b80e: check A (a number, not a gate): 2 of 155660 compared tokens differ from vLLM's own head (0.0013%)
+e2egate-20261231-070517-f8b80e: check B: GATE PASS: the head equals the pinned native scorer in 2 of 2 replayed cases; all 2 differing tokens were saved; pruning changed the kernel's token in 0 of 155660 rows [two-pass-target, e2e-two-pass-target-verify-20261231-070126-22f843]
+e2e-stock-20261231-070519-4dce1e valid  TTFT p50 70.5 ms  TPOT p50 6.578 ms  step n/a ms  1145 tok/s  KV 108032  head rows None of 132445 tokens, fallbacks None  correct 476/512
+e2e-two-pass-target-20261231-070806-368780 valid  TTFT p50 69.9 ms  TPOT p50 6.434 ms  step n/a ms  1170 tok/s  KV 107008  head rows 156700 of 132996 tokens, fallbacks 0  correct 477/512  draft steps 5062, rows 156699, draft head False
+e2e-two-pass-draft-20261231-071054-e12971 valid  TTFT p50 68.6 ms  TPOT p50 6.324 ms  step n/a ms  1187 tok/s  KV 107520  head rows 0 of 132424 tokens, fallbacks 0  correct 476/512
+e2e-two-pass-20261231-071336-e1086d valid  TTFT p50 68.1 ms  TPOT p50 6.200 ms  step n/a ms  1213 tok/s  KV 106496  head rows 156136 of 132445 tokens, fallbacks 0  correct 476/512  draft steps 5043, rows 156135, draft head True
+e2e-two-pass-target-20261231-071617-28898a valid  TTFT p50 69.9 ms  TPOT p50 6.432 ms  step n/a ms  1170 tok/s  KV 107008  head rows 156700 of 132996 tokens, fallbacks 0  correct 477/512  draft steps 5062, rows 156699, draft head False
+e2e-two-pass-draft-20261231-071903-21a5d1 valid  TTFT p50 68.7 ms  TPOT p50 6.330 ms  step n/a ms  1189 tok/s  KV 107520  head rows 0 of 132996 tokens, fallbacks 0  correct 477/512
+e2e-two-pass-20261231-072149-1eaa15 valid  TTFT p50 68.2 ms  TPOT p50 6.209 ms  step n/a ms  1212 tok/s  KV 106496  head rows 156700 of 132996 tokens, fallbacks 0  correct 477/512  draft steps 5062, rows 156699, draft head True
+e2e-stock-20261231-072433-781118 valid  TTFT p50 70.5 ms  TPOT p50 6.564 ms  step n/a ms  1147 tok/s  KV 108032  head rows None of 132419 tokens, fallbacks None  correct 478/512
+e2e-two-pass-draft-20261231-072723-f69794 valid  TTFT p50 68.8 ms  TPOT p50 6.337 ms  step n/a ms  1188 tok/s  KV 107520  head rows 0 of 132996 tokens, fallbacks 0  correct 477/512
+e2e-two-pass-20261231-073005-163ddc valid  TTFT p50 68.2 ms  TPOT p50 6.201 ms  step n/a ms  1213 tok/s  KV 106496  head rows 156380 of 132745 tokens, fallbacks 0  correct 476/512  draft steps 5052, rows 156379, draft head True
+e2e-stock-20261231-073247-4dab96 valid  TTFT p50 70.5 ms  TPOT p50 6.574 ms  step n/a ms  1146 tok/s  KV 108032  head rows None of 132894 tokens, fallbacks None  correct 479/512
+e2e-two-pass-target-20261231-073535-80c6e3 valid  TTFT p50 69.9 ms  TPOT p50 6.430 ms  step n/a ms  1170 tok/s  KV 107008  head rows 156024 of 132348 tokens, fallbacks 0  correct 477/512  draft steps 5040, rows 156022, draft head False
+
+e2e-20261231-065642-5d3d49  NVIDIA L40S (modal)  Qwen/Qwen3-4B  vLLM 0.35.0  512 requests of gsm8k_heldout.jsonl, closed loop, concurrency 8, up to 512 tokens
+gated in this series: GATE PASS (e2egate-20261231-070515-5e0d2e, e2egate-20261231-070517-f8b80e)
+arm               runs  TTFT p50  TTFT p95  TPOT p50  TPOT p95  step ms   tok/s  KV tokens   tokens from the arm's head
+stock                3      70.5      73.7     6.574     7.282      n/a    1146     108032   
+two-pass             3      68.2      71.9     6.201     6.916      n/a    1213     106496   469216 head rows for 398186 tokens (with a draft model rejected positions are scored too), 0 steps fell back
+two-pass-target      3      69.9      72.6     6.432     7.206      n/a    1170     107008   469424 head rows for 398340 tokens (with a draft model rejected positions are scored too), 0 steps fell back
+two-pass-draft       3      68.7      71.8     6.330     7.086      n/a    1188     107520   the draft model's head only; the target's tokens come from vLLM's own head
+two-pass against stock: TPOT p50 -5.7%, TPOT p95 -5.0%, TTFT p50 -3.3%, tokens/s +5.8%
+two-pass-target against stock: TPOT p50 -2.2%, TPOT p95 -1.0%, TTFT p50 -0.8%, tokens/s +2.1%
+two-pass-draft against stock: TPOT p50 -3.7%, TPOT p95 -2.7%, TTFT p50 -2.5%, tokens/s +3.6%
+answers with identical text: stock against two-pass 850 of 1536; stock against two-pass-target 863 of 1536; stock against two-pass-draft 841 of 1536; stock against stock 879 of 1536; two-pass against two-pass 872 of 1536; two-pass-target against two-pass-target 1134 of 1536; two-pass-draft against two-pass-draft 1076 of 1536
+  (batches form differently from run to run, so texts differ between two runs of the same arm too)
+answers scored against the reference number (512 questions; a text without a final 'Answer:' counts as wrong)
+run                             correct   share  no answer  cut at limit   against stock round 0: only it wrong / only this run wrong (sign test p)
+two-pass verify              478 of 512    93.4%          9            10   7 / 5 (p = 0.77)
+two-pass-target verify       475 of 512    92.8%         10            10   4 / 5 (p = 1.00)
+stock round 0                476 of 512    93.0%          7             7   
+two-pass-target round 0      477 of 512    93.2%          7             8   4 / 3 (p = 1.00)
+two-pass-draft round 0       476 of 512    93.0%          7             9   6 / 6 (p = 1.00)
+two-pass round 0             476 of 512    93.0%          7             8   4 / 4 (p = 1.00)
+two-pass-target round 1      477 of 512    93.2%          7             8   4 / 3 (p = 1.00)
+two-pass-draft round 1       477 of 512    93.2%          7             8   4 / 3 (p = 1.00)
+two-pass round 1             477 of 512    93.2%          7             8   4 / 3 (p = 1.00)
+stock round 1                478 of 512    93.4%          9            10   7 / 5 (p = 0.77)
+two-pass-draft round 2       477 of 512    93.2%          7             8   4 / 3 (p = 1.00)
+two-pass round 2             476 of 512    93.0%          8             9   6 / 6 (p = 1.00)
+stock round 2                479 of 512    93.6%          9             9   5 / 2 (p = 0.45)
+two-pass-target round 2      477 of 512    93.2%          9             9   5 / 4 (p = 1.00)
+verify run (two-pass): 2 of 156084 compared tokens differ from vLLM's own head (0.0013%)
+  compared: all 156084 verification positions of the run, for 132506 generated tokens. With a draft model the positions of rejected draft tokens are scored and compared too, so there are more positions than tokens
+  pruned against the full kernel (same state, weights and batch): 0 of 156084 rows differ; the draft model's head: 0 rows differ
+  check B, the gate (e2egate-20261231-070515-5e0d2e): GATE PASS: the head equals the pinned native scorer in 2 of 2 replayed cases; all 2 differing tokens were saved; pruning changed the kernel's token in 0 of 156084 rows
+verify run (two-pass-target): 2 of 155660 compared tokens differ from vLLM's own head (0.0013%)
+  compared: all 155660 verification positions of the run, for 132220 generated tokens. With a draft model the positions of rejected draft tokens are scored and compared too, so there are more positions than tokens
+  pruned against the full kernel (same state, weights and batch): 0 of 155660 rows differ
+  check B, the gate (e2egate-20261231-070517-f8b80e): GATE PASS: the head equals the pinned native scorer in 2 of 2 replayed cases; all 2 differing tokens were saved; pruning changed the kernel's token in 0 of 155660 rows
+graphics clock 2520 to 2520 MHz (not locked)
