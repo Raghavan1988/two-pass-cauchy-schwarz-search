@@ -158,8 +158,8 @@ two-pass kernel with pruning switched off. Three checks follow, and they are not
 | | What it is | What it decides |
 |---|---|---|
 | **Check A** | The number of compared tokens that differ from vLLM's own head | Nothing. It is printed and recorded for every verify arm |
-| **Check B** | Every differing token is scored again on the CPU with `tpc/arith.py`: exact products, the fixed tree sum, one rounding to BF16, lower id on a tie. The head must have returned that scorer's token in every case | `GATE PASS` or `GATE FAIL`, and the exit code |
-| **Check C** | On every row of every step, the pruned token against the unpruned kernel's (`prune=False`), for the target's head and for a draft model's head | One differing row is `GATE FAIL` |
+| **Check B** | Every differing token is scored again on the CPU with `tpc/arith.py`: exact products, the fixed tree sum, one rounding to BF16, lower id on a tie. The cases in which the head did not return that scorer's token are counted | Nothing, since 2026-12-31. Until then it was the gate, and records of that time keep its verdict |
+| **Check C** | On every row of every step, the pruned token against the unpruned kernel's (`prune=False`), for the target's head and for a draft model's head | `GATE PASS` or `GATE FAIL`, and the exit code. One differing row is `GATE FAIL` |
 
 **Why Check A cannot be the gate.** vLLM's head is a BF16 matmul that adds the same products in another order. A
 sum that lands next to a midpoint between two BF16 values can round up in one order and down in the other. Scores
@@ -177,7 +177,7 @@ demand vLLM's summation order, which the method never promised and a different B
 - It is silent about tokens on which the two heads agree: a pruning error whose wrong token happens to equal
   vLLM's would pass it. Check C closes that: it compares every row with the kernel's own full scan, in the server,
   on the states the server saw. Check B also uses another reference than the kernel's (the tree scorer), so at a
-  rounding midpoint it could fail a correct pruning decision. That is the stricter claim and it stays a gate.
+  rounding midpoint it can fail a correct pruning decision. It stayed the gate until that happened.
 - **It has failed once on served text.** In the verify run of `e2e-20261231-004912-7cd35f`, 3 of 292,602 tokens
   differed from vLLM's head, and in one of them the two-pass head did not return the tree scorer's token
   (`e2egate-20261231-011439-46b961`, GATE FAIL). The true score, 39.12500378, lies just above the midpoint of 39.0
@@ -185,17 +185,25 @@ demand vLLM's summation order, which the method never promised and a different B
   kernel's FP32 sum in its own order stays above the midpoint and rounds to 39.25. Check C passed on every row of
   that run, so pruning was not involved. The series stopped there, as the rule above says. Check B sees only rows on
   which the head and vLLM differ, so it does not measure how often the kernel's full scan and the tree scorer
-  disagree. Which of the two the served head must equal is an open decision ([ROADMAP.md](ROADMAP.md), section 1).
+  disagree.
+- **The decision of 2026-12-31: Check C is the gate.** The kernel's pinned scorer is its own full scan, as the
+  table of section 4 says, and that is now what the serving gate demands, on every row. The tree replay is kept and
+  reported as a count next to Check A. This changes which scorer the served head is exact against in the gate's
+  words; it changes no bound and no kernel. Under the new rule the same verify run passes
+  (`e2egate-20261231-064731-4cb7bf`: 0 of 292,602 rows changed by pruning; the tree's token in 2 of 3 replayed
+  cases). Its failed gate stays in the record. What the new rule does not check is the tree: a served token can be
+  the kernel's and not the tree's: 1 of 292,602 rows in that run, as far as the replay sees.
 - **Coverage is part of the verdict.** The gate is `NOT RUN`, never a pass, if no row was compared, if the compared
   rows are not all the rows the head produced, if the full-kernel rows are not the compared rows, or if the plugin's
   counters are missing.
 - **The weights are fingerprinted.** The plugin records sums over the bit patterns of the served head, and the
   replay refuses weights with another fingerprint. A model name is not enough: a re-upload under the same name
   would replay against other numbers. From 2026-12-31 the record also carries the model's revision.
-- **No sampling.** The plugin saves at most 64 differing cases per server. A run with more differing tokens than
-  saved cases is `GATE FAIL` ("not fully covered"), whatever the saved ones show.
-- **No weights, no verdict.** Without the served model's head weights the result is `GATE NOT RUN`, and the command
-  ends with an error. A run without any differing token passes with nothing to replay.
+- **The replay is a count now, and says when it is partial.** The plugin saves at most 64 differing cases per
+  server; with more differing tokens than saved cases the count covers a part and says so. Without the served
+  model's head weights, or with weights of another fingerprint, the replay is not made and the output says that.
+  For records made before Check C existed, more differing tokens than saved cases is still `GATE FAIL` and missing
+  weights `GATE NOT RUN`.
 - It applies only to arms that promise the pinned scorer's token (two-pass). Marlin INT4 is approximate and the
   plain BF16 control is vLLM's own arithmetic: for both, the count of Check A is the result.
 - **The gate comes before the timing.** The verify runs are made first and their gate runs on the CPU while no

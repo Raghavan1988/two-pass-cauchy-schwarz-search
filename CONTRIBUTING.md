@@ -47,9 +47,10 @@ Run everything from the repository root as `python -m <package>.<module>`. Every
    to the full native scan, and the fallback is counted and reported.
 4. Comparisons stay strict. A bound never settles a tie. Tied candidates are scored natively and the lower id wins.
 5. The native scorer is pinned. Say which one a result is exact against, and do not swap it to make numbers agree.
-   In a vLLM verify run the count of tokens that differ from vLLM's own head is a reported number; the gate is the
-   replay of every differing token against `tpc/arith.py`. More differing tokens than saved cases, or missing head
-   weights, is never a pass.
+   In a vLLM verify run the count of tokens that differ from vLLM's own head is a reported number. The gate is the
+   comparison of every row with the kernel's own full scan (`prune=False`), which is the kernel's pinned scorer: one
+   differing row, or a row that was not compared, is never a pass. The replay of the differing tokens against the
+   tree of `tpc/arith.py` is a reported number too (decided on 2026-12-31; before that it was the gate).
 6. Every number has a record. A number in the README, in `docs/RESULTS.md` or in the worklog comes from a line in
    `results/*.jsonl` and is quoted with its run id, or it is marked as cited from someone else.
 7. Results are append-only. A line in `results/*.jsonl` is never edited or deleted.

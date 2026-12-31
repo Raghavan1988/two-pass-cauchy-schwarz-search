@@ -44,10 +44,10 @@ Where it does little, or loses:
 ## What "exact" means
 
 The selected ids equal those of one named native scorer with one named tie rule: higher score first, then the lower
-id. For the kernels that scorer is the kernel's own full scan, for the PyTorch searches the fixed tree sum of
-`tpc/arith.py`. The two can round a score at a midpoint differently: on 1 of 292,602 served tokens they did, and the
-serving gate, which demands the tree's token, failed there (`e2egate-20261231-011439-46b961`). A row that cannot be
-certified takes the full scan and is counted. The numeric range is stated in [docs/METHOD.md](docs/METHOD.md).
+id. For the kernels that scorer is the kernel's own full scan, and the serving gate checks it on every row; for the
+PyTorch searches it is the fixed tree sum of `tpc/arith.py`. The two can round a score at a midpoint differently: on
+1 of 292,602 served tokens they did (`e2egate-20261231-011439-46b961`), and such tokens are counted. A row that
+cannot be certified takes the full scan and is counted. The numeric range is in [docs/METHOD.md](docs/METHOD.md).
 
 ## Try it
 

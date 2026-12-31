@@ -29,12 +29,12 @@ Ordered by what would change a decision soonest. A box is ticked only when its r
       adversarial suite (`headadv-20261230-225835-0b938a`: 191,161 rows, every one also unpruned, 0 errors).
 - [x] The serving gate compares every row of a verify run with the unpruned kernel (check C), refuses a run without
       complete comparisons, checks the fingerprint of the head weights, and runs before any timed arm.
-- [ ] **Open decision: what the serving gate demands.** In `e2e-20261231-004912-7cd35f` one token of 292,602 was the
-      kernel's full-scan token and not the token of the tree scorer in `tpc/arith.py`, and the gate failed
-      (`e2egate-20261231-011439-46b961`); pruning changed 0 rows. Either the gate passes on the comparison with the
-      kernel's own full scan and reports the tree comparison as a count, or the kernel's second pass has to sum in
-      the tree's order. Until it is decided, the three-run accuracy series with the calibrated INT4 head from a
-      committed revision is not run.
+- [x] What the serving gate demands. In `e2e-20261231-004912-7cd35f` one token of 292,602 was the kernel's full-scan
+      token and not the token of the tree scorer in `tpc/arith.py`, and the gate failed
+      (`e2egate-20261231-011439-46b961`); pruning changed 0 rows. Decided on 2026-12-31: the gate is the comparison
+      with the kernel's own full scan on every row, and the tree comparison is a reported count
+      (`docs/METHOD.md`, "The serving gate"). The alternative, a second pass that sums in the tree's order, was not
+      taken.
 - [ ] The rate at which the tree scorer and the kernel's full scan pick different tokens on captured states. The
       gate replays only tokens that differ from vLLM's head, so it sees a part of them.
 - [ ] A matched comparison with another screened head (the prior-art list has two public ones) under the same

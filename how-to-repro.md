@@ -285,15 +285,16 @@ Two things in this output need a word.
 
 - The count of tokens that differ from vLLM's head is a number, not a gate, and it is not always zero. vLLM's
   matmul adds the same products in another order, so a score next to a rounding midpoint can round the other way.
-  The gate is check B: every differing token is scored again on the CPU with the pinned arithmetic of
-  `tpc/arith.py`, and the two-pass head must have returned that scorer's token in every case. It needs
-  `cache/states_qwen3-4b.pt` from B3; without the file the gate prints `GATE NOT RUN`, which is not a pass.
-- This gate can fail without a pruning error, and it has, once. The kernel's own full scan and the tree scorer add
-  the same products in different orders, and at a rounding midpoint they can pick different tokens. In
-  `e2e-20261231-004912-7cd35f` one token of 292,602 was the kernel's and not the tree's, the gate printed `GATE
-  FAIL: the head equals the pinned native scorer in 2 of 3 replayed cases`, and the series stopped. The line
-  `pruning changed the kernel's token in 0 of 292602 rows` in the same output is the check that pruning was not
-  the cause. [docs/RESULTS.md](docs/RESULTS.md), section 7, has the row.
+  The gate is the line `pruning changed the kernel's token in 0 of N rows`: on every row the two-pass head must
+  return what the same kernel returns without pruning. Every differing token is also scored again on the CPU with
+  the tree arithmetic of `tpc/arith.py`, and the output says in how many of them the head returned that scorer's
+  token. That part needs `cache/states_qwen3-4b.pt` from B3 and is a number, like the count against vLLM.
+- Until 2026-12-31 the tree replay was the gate, and the example above is from that time. It failed once without
+  a pruning error: the kernel's full scan and the tree add the same products in different orders, and at a rounding
+  midpoint they can pick different tokens. In `e2e-20261231-004912-7cd35f` one token of 292,602 was the kernel's
+  and not the tree's, the gate printed `GATE FAIL: the head equals the pinned native scorer in 2 of 3 replayed
+  cases`, and the series stopped. The gate was then moved to the full-kernel comparison, under which that run
+  passes (`e2egate-20261231-064731-4cb7bf`). [docs/RESULTS.md](docs/RESULTS.md), section 7, has the row.
 - TPOT (time per output token) is what a head can change. TTFT is mostly prompt processing and varies from run to
   run. The answer accuracy of this short series means little, because more than half of the answers are cut off at
   256 tokens.

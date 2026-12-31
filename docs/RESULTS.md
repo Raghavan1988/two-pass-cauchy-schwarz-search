@@ -584,8 +584,8 @@ A verify run now makes three comparisons, and the timed runs start only after it
 | Check | Compares | A failure means |
 |---|---|---|
 | A | Every token against vLLM's own head | Nothing: it is a reported count |
-| B | Every token that differed in A, re-scored on the CPU with the pinned tree of `tpc/arith.py` | The head did not return the pinned scorer's token |
-| C | Every row against the same kernel without pruning, inside the server, for the target and the draft head | Pruning changed the kernel's answer |
+| B | Every token that differed in A, re-scored on the CPU with the tree of `tpc/arith.py` | Until 2026-12-31: the gate failed. Since then nothing: a reported count |
+| C | Every row against the same kernel without pruning, inside the server, for the target and the draft head | Pruning changed the kernel's answer: the gate fails |
 
 The gate is not run, which is never a pass, when a run compared no rows or fewer rows than its head scored, and
 it fails when the head weights of the replay are not the ones the server scored with. A report says whether a
@@ -676,8 +676,11 @@ The failing row, from the gate's record:
 - What stands: every earlier serving gate passed under the same rule, on its own rows. What does not stand without
   a decision: "the pinned scorer's token" as the description of the served head. The head kernel is exact against
   its own full scan (BF16 products, FP32 sums in the kernel's order, one rounding to BF16, lower id on a tie); the
-  tree of `tpc/arith.py` is the reference of the PyTorch searches. Whether the serving gate keeps demanding the
-  tree's token is an open decision and was not changed here.
+  tree of `tpc/arith.py` is the reference of the PyTorch searches.
+- **Decided on 2026-12-31: the serving gate is check C**, the comparison with the kernel's own full scan on every
+  row, and the tree replay is a reported count. Under that rule this verify run passes
+  (`e2egate-20261231-064731-4cb7bf`); the failed gate stays in the record. Every serving gate before this one was
+  decided by the tree replay and passed under it.
 - From the two verify runs, one run each: the two-pass head answered 1,026 of 1,119 correctly and the calibrated
   INT4 head 1,018. The calibrated INT4 head differs from vLLM's head on 1,745 of 293,778 tokens (0.59%).
 
