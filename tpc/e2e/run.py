@@ -108,6 +108,11 @@ def _complete(r: dict, rows_key: str) -> bool:
 
 def _covered(r: dict, rows_key: str) -> str:
     early = _early_stops(r)
+    if r.get("spec_steps"):                                           # a draft model: the head scores every verification position
+        if r[rows_key] < r["output_tokens"]:                          # every generated token has a position, so fewer rows than tokens is a fault
+            return f"{r[rows_key]} verification positions for {r['output_tokens']} generated tokens: NOT the expected count"
+        return (f"all {r[rows_key]} verification positions of the run, for {r['output_tokens']} generated tokens. With a draft model the "
+                "positions of rejected draft tokens are scored and compared too, so there are more positions than tokens")
     if _complete(r, rows_key):
         return f"all {r['output_tokens']} generated tokens, plus one discarded step for each of the {early} requests that stopped before the token limit"
     return f"the run generated {r['output_tokens']} tokens and {early} requests stopped before the token limit: NOT the expected count"
@@ -369,9 +374,13 @@ def report(series: str | None) -> None:
         if arm == "stock":
             used = ""
         elif all(r.get("head_rows") is not None for r in sel):
-            full = all(_complete(r, "head_rows") for r in sel)
-            used = (f"{'every token' if full else 'NOT every token'} ({sum(r['head_rows'] for r in sel)} head rows, "
-                    f"{sum(r['output_tokens'] for r in sel)} tokens), {sum(r['fallback_steps'] or 0 for r in sel)} steps fell back")
+            n_rows, n_tokens, fell = sum(r["head_rows"] for r in sel), sum(r["output_tokens"] for r in sel), sum(r["fallback_steps"] or 0 for r in sel)
+            if any(r.get("spec_steps") for r in sel) and all(r["head_rows"] >= r["output_tokens"] for r in sel):
+                # a draft model: rejected positions are scored too, so rows exceed tokens. Fewer rows than tokens falls through to the warning
+                used = f"{n_rows} head rows for {n_tokens} tokens (with a draft model rejected positions are scored too), {fell} steps fell back"
+            else:
+                full = all(_complete(r, "head_rows") for r in sel)
+                used = f"{'every token' if full else 'NOT every token'} ({n_rows} head rows, {n_tokens} tokens), {fell} steps fell back"
         else:                                                         # records made before the counters were final
             used = f"at least {sum(r['two_pass_steps'] or 0 for r in sel)} steps, {sum(r['fallback_steps'] or 0 for r in sel)} fell back"
         print(f"{arm:<17} {len(sel):>4} {m['ttft_ms_p50']:>9.1f} {m['ttft_ms_p95']:>9.1f} {m['tpot_ms_p50']:>9.3f} {m['tpot_ms_p95']:>9.3f} {step} "
@@ -392,7 +401,7 @@ def report(series: str | None) -> None:
     if any(pairs.values()):
         print("answers with identical text: " + "; ".join(f"{k} {sum(same(x, y) for x, y in v)} of {sum(len(x['answers']) for x, _ in v)}"
                                                            for k, v in pairs.items() if v))
-        print("  (batches form differently from run to run, so texts differ between two runs of the SAME arm too)")
+        print("  (batches form differently from run to run, so texts differ between two runs of the same arm too)")
     graded = [r for r in rows if r.get("scored") and r["valid"]]
     if graded:
         ref = next((r for r in graded if r["arm"] == "stock"), graded[0])

@@ -77,6 +77,18 @@ def test_row_count_rule_of_a_complete_run():
     assert _early_stops({**r, "stops_at_limit": None}) == 8          # an old record without its raw files: nothing known to subtract
 
 
+def test_report_wording_with_a_draft_model():
+    """With draft tokens the head scores rejected positions too. The report says so instead of calling the row count a failed check."""
+    from tpc.e2e.run import _covered
+
+    r = {"run_id": "none", "requests": 10, "length_stops": 2, "stops_at_limit": 1, "max_tokens": 512, "output_tokens": 1000, "verify_rows": 1007}
+    assert "plus one discarded step" in _covered(r, "verify_rows")
+    assert "NOT the expected count" in _covered({**r, "verify_rows": 1100}, "verify_rows")
+    said = _covered({**r, "verify_rows": 1100, "spec_steps": 40}, "verify_rows")
+    assert "all 1100 verification positions" in said and "NOT" not in said
+    assert "NOT the expected count" in _covered({**r, "verify_rows": 990, "spec_steps": 40}, "verify_rows")    # fewer positions than tokens
+
+
 def test_replay_never_falls_through_to_a_serving_run(monkeypatch):
     import pytest
 
