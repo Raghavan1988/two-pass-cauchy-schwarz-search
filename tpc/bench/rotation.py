@@ -21,7 +21,8 @@ tpc/bench/embeddings.py.
                                      [--blocks 128]                       # in brackets: the defaults; --blocks has none
     python -m tpc.bench.rotation report [--run <id>]
 
-The one recorded run was made on Modal: TPC_RESULTS=results/cloud/modal-retrieval-l40s-20261229-125416 re-prints it.
+Two runs are recorded: one made on Modal (TPC_RESULTS=results/cloud/modal-retrieval-l40s-20261229-125416 re-prints it) and
+one on a laptop GPU (results/rotation.jsonl).
 """
 from __future__ import annotations
 
