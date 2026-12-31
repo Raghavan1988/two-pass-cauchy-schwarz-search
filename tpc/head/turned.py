@@ -40,7 +40,7 @@ ROUND, SLACK, BOUND_UP and the factors below are part of the proof: a smaller va
 """
 from __future__ import annotations
 
-from tpc.head.kernel import BOUND_UP, GROUP, ROUND, SEED_BLOCK, SUB, Head, _kernels, slack
+from tpc.head.kernel import BOUND_UP, GROUP, ROUND, SEED_BLOCK, SUB, W_MIN, X_HI, X_LO, Head, _kernels, slack
 
 EXTRA = 3                          # columns after the G groups: ||w||, ||u|| + ||u - Q||, ||w - V u||
 U64 = 2.0**-53
@@ -114,6 +114,8 @@ def pack_turned(w, v, stored: int, block_n: int = 64, rows: int = 8192) -> Head:
     e = torch.cat(es)
     if not torch.isfinite(e).all() or not all(torch.isfinite(s.float()).all() for s in ss):
         raise ValueError("values that are NaN, infinite or too large for an FP16 scale cannot be certified")
+    if float(e[:, g].max()) < W_MIN * 1.01:                           # column g is ||w|| * 1.01, as in kernel.py
+        raise ValueError(f"the largest row norm of these weights is below {W_MIN:g}: outside the range the bound is derived for")
     unit = (e.amax(0) / 255).clamp_min(1e-30).float()                 # FP32, as the kernel reads it
     e8 = (e / unit.double()).ceil().clamp(0, 255).to(torch.uint8)     # rounded up; the largest value of a column is 255 or 256 -> 255 ...
     if bool(((e8.double() * unit.double()) < e * (1 - 2.0**-20)).any()):   # ... so check that no value lost anything to the clamp
@@ -134,10 +136,11 @@ def turn(x, v, absv):
 
     if x.is_cuda and torch.backends.cuda.matmul.allow_tf32:
         raise RuntimeError("the turn needs IEEE FP32: set torch.backends.cuda.matmul.allow_tf32 = False")
-    xf, k = x.float(), x.shape[1]
-    z = xf @ v
-    dz = (xf.abs() @ absv) * (k * TURN * 1.001) + k * 2.0**-149       # 1.001: the FP32 sum of |x| |V| is itself up to K u short
-    return z.contiguous(), dz.square().sum(-1).add(1.0e-30).sqrt() * 1.001
+    with torch.autocast(x.device.type, enabled=False):                # under autocast the product would run in BF16 or FP16
+        xf, k = x.float(), x.shape[1]
+        z = xf @ v.float()
+        dz = (xf.abs() @ absv.float()) * (k * TURN * 1.001) + k * 2.0**-149   # 1.001: the FP32 sum of |x| |V| is itself up to K u short
+        return z.contiguous(), dz.square().sum(-1).add(1.0e-30).sqrt() * 1.001
 
 
 def query_columns(x, z, dz, unit, g: int, slack_k: float):
@@ -167,7 +170,7 @@ def _turned():
 
     @triton.jit
     def turned_prep(x_ptr, z_ptr, dz_ptr, unit_ptr, x16_ptr, sum_ptr, norm_ptr, sx, K, G: tl.constexpr, GS: tl.constexpr,
-                    GROUP: tl.constexpr, SLACK: tl.constexpr):
+                    GROUP: tl.constexpr, SLACK: tl.constexpr, X_LO: tl.constexpr, X_HI: tl.constexpr):
         # one program per row: the FP16 copy of the turned query, its sum per stored group, and the 32 query-side numbers of
         # the bound (module docstring). 1e-30 inside the roots: squares below 1e-38 underflow, so a sum of them can read as zero
         m = tl.program_id(0)
@@ -197,6 +200,10 @@ def _turned():
         tl.store(norm_ptr + m * 32 + G + 2, xn * 1.001 * tl.load(unit_ptr + G + 2))
         for g in range(G + 3, 32):
             tl.store(norm_ptr + m * 32 + g, 0.0)
+        # outside the supported range of kernel.py (too small, too large, NaN) the first column becomes infinite: every token
+        # has a nonzero code there, so every block of the row is rescored
+        inside = (total >= X_LO) & (total <= X_HI)
+        tl.store(norm_ptr + m * 32, tl.where(inside, tl.load(norm_ptr + m * 32), float("inf")))
 
     _T = turned_prep
     return _T
@@ -226,7 +233,7 @@ class TurnedHead:
         self.top, self.idx = f(max_m, self.tiles), f(max_m, self.tiles, t=torch.int32)
         self.ub, self.floor = f(max_m, self.subs), f(max_m)
         self.best, self.tok, self.cnt = f(max_m, self.chunks), f(max_m, self.chunks, t=torch.int32), f(max_m, self.chunks, t=torch.int32)
-        self.out, self.score = f(max_m, t=torch.int32), f(max_m)
+        self.out, self.score, self.seed = f(max_m, t=torch.int32), f(max_m), f(max_m, t=torch.int32)
 
     @property
     def bytes_read(self) -> int:
@@ -245,15 +252,16 @@ class TurnedHead:
         _, screen, seed, rescore, pick = _kernels()
         h, g, sx = self.h, self.g, x.stride(0)
         z, dz = turn(x, self.v, self.absv)
-        _turned()[(m,)](x, z, dz, h.e_unit, self.x16, self.sum, self.norm, sx, k, G=g, GS=self.stored, GROUP=GROUP, SLACK=self.slack)
+        _turned()[(m,)](x, z, dz, h.e_unit, self.x16, self.sum, self.norm, sx, k, G=g, GS=self.stored, GROUP=GROUP, SLACK=self.slack,
+                         X_LO=X_LO, X_HI=X_HI)
         screen[(self.tiles, -(-m // 16))](self.x16, self.sum, self.norm, h.q, h.s, h.e, self.top, self.idx, self.ub, m, self.n, k,
                                          self.tiles, self.subs, G=self.stored, BN=self.block_n, SUB=SUB, GROUP=GROUP, BOUND_UP=BOUND_UP,
                                          num_warps=self.num_warps)
-        seed[(m,)](x, h.w, self.norm, h.e, self.top, self.idx, self.floor, sx, self.tiles, self.n, K=k, G=g, BLOCK=SEED_BLOCK,
+        seed[(m,)](x, h.w, self.norm, h.e, self.top, self.idx, self.floor, self.seed, sx, self.tiles, self.n, K=k, G=g, BLOCK=SEED_BLOCK,
                    BK=self.seed_bk, FLOOR_SLACK=self.floor_slack)
         if not prune:
             self.floor[:m] = float("-inf")
-        rescore[(m, self.chunks)](x, h.w, self.ub, self.floor, self.best, self.tok, self.cnt, sx, self.subs, self.chunks, K=k,
+        rescore[(m, self.chunks)](x, h.w, self.ub, self.floor, self.seed, self.best, self.tok, self.cnt, sx, self.subs, self.chunks, K=k,
                                  CHUNK=self.chunk, SUB=SUB, BK=self.rescore_bk)
         block = 1 << (self.chunks - 1).bit_length()
         pick[(m,)](self.best, self.tok, self.out, self.score, self.chunks, self.n, BLOCK=block)

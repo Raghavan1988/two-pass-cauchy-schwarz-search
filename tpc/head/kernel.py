@@ -41,6 +41,21 @@ A NaN compares as "cannot rule out", so a block is skipped only on a true `ub < 
 defined answer: they get a valid token id and do not disturb the other rows. pack() refuses weights it cannot certify (NaN, infinite,
 or too large for an FP16 scale).
 
+Where the derivation holds (the supported domain). Every term above is a statement about FP32 values that neither underflow nor
+overflow. Three guards keep the kernel inside that range, and none of them makes a bound smaller:
+  norms in FP64  pack() computes the error norms and the row norms in FP64, where the square of any BF16 value is a normal number
+                 (in FP32 the square of a weight below 2^-63 loses bits and below 2^-75 is zero, which once stored a row norm of
+                 zero for a head of tiny weights). The uint8 code is rounded up and pack() checks every decoded norm against the
+                 FP64 value before it returns.
+  head too small pack() refuses a head whose largest row norm is below W_MIN = 2^-40: with it the last bound column,
+                 (SLACK ||x|| + ||x - x16||) ||w||, could fall into FP32's subnormal range, where tensor cores are not specified.
+  row out of range  head_prep sends a row to the full scan (an infinite bound) unless X_LO <= ||x||^2 <= X_HI, 2^-40 and 2^100:
+                 below, the products of the bound can underflow; above, the sums of the exact scores can overflow. A zero row, a row
+                 of tiny values and a row of huge values are therefore scored by the full rescore. `full_scans` counts such rows.
+Inside the range the smallest value the last column can take is 2^-20 * SLACK * W_MIN / 255, about 1e-24 for K = 2560.
+The block of the screen's winner is always rescored, whatever its bound: the set of rescored blocks is never empty, so the result
+is never a made-up id.
+
 int4 unpacking: nibble u = q + 8 is OR-ed into FP16 mantissa bits, giving v = 1 + u/16 without an int -> float conversion. Then
 q = 16 v - 24, so  x . q = 16 (x . v) - 24 sum(x),  and sum(x) per group is computed once per row.
 
@@ -59,6 +74,8 @@ SUB = 16                          # tokens per rescore block
 ROUND = 0.005                     # rounding inside the screen, as a multiple of scale * ||x_g|| per group (derivation above)
 BOUND_UP = 1.003                  # the TF32 dot of the bound can lose up to 2^-10 of it (derivation above)
 SEED_BLOCK = 4096                 # tiles per row the seed kernel can hold (N <= SEED_BLOCK * block_n)
+W_MIN = 2.0**-40                  # pack() refuses a head whose largest row norm is below this (supported domain, above)
+X_LO, X_HI = 2.0**-40, 2.0**100   # rows with ||x||^2 outside this range are scored by the full rescore (supported domain, above)
 
 
 def slack(k: int) -> float:
@@ -91,6 +108,7 @@ def pack(w, block_n: int = 64) -> Head:
     if n % SUB or block_n % SUB:
         raise ValueError(f"N = {n} and block_n = {block_n} must be multiples of {SUB}")
     qs, ss, es = [], [], []
+    D = torch.float64
     for part in w.split(16384):                                       # keeps the FP32 temporaries small
         f = part.float().reshape(-1, g, GROUP)
         peak = f.abs().amax(-1, keepdim=True).clamp_min(1e-6)
@@ -108,17 +126,56 @@ def pack(w, block_n: int = 64) -> Head:
         word = u[:, :, 0] | u[:, :, 1] << 4 | u[:, :, 2] << 8 | u[:, :, 3] << 12
         qs.append(torch.where(word > 32767, word - 65536, word).to(torch.int16).reshape(-1, g, 32))
         ss.append(best_s[..., 0].to(torch.float16))
-        es.append(torch.cat([best_e[..., 0].sqrt() * 1.0001 + ROUND * best_s[..., 0], f.flatten(1).norm(dim=1, keepdim=True) * 1.01], 1))
-    e = torch.cat(es)
+        # the norms in FP64: an FP32 square of a small weight underflows, and the norm would come out too small or zero
+        d = part.to(D).reshape(-1, g, GROUP)
+        err = (best_q.to(D) * best_s.to(D) - d).square().sum(-1).sqrt()
+        es.append(torch.cat([err * 1.0001 + ROUND * best_s[..., 0].to(D), d.flatten(1).square().sum(1, keepdim=True).sqrt() * 1.01], 1))
+    e = torch.cat(es)                                                 # FP64 [N, G + 1]: what each uint8 code must not fall below
     if not torch.isfinite(e).all():
         raise ValueError("weights that are NaN, infinite or too large for an FP16 scale (|w| > 458,000) cannot be certified")
-    unit = (e.amax(0) / 255).clamp_min(1e-30)
-    e8 = (e / unit).ceil().clamp(0, 255).to(torch.uint8)
+    if float(e[:, g].max()) < W_MIN * 1.01:
+        raise ValueError(f"the largest row norm of these weights is below {W_MIN:g}: outside the range the bound is derived for")
+    unit = torch.nextafter((e.amax(0) / 255).float(), torch.tensor(float("inf"), device=e.device)).clamp_min(1e-30)   # FP32, rounded up
+    e8 = (e / unit.to(D)).ceil().clamp(0, 255).to(torch.uint8)
+    if not (e8.to(D) * unit.to(D) >= e).all():                        # the decoded norm, as the kernel reads it, against FP64
+        raise ValueError("a stored error norm decodes below its FP64 value: cannot be certified")
     cols, rows = 32 - e8.shape[1], -n % block_n                       # pad to 32 columns, and to whole tiles
     F = torch.nn.functional.pad
     q = F(torch.cat(qs), (0, 0, 0, 0, 0, rows)).reshape(-1, block_n, g, 32).transpose(1, 2).contiguous()
     sc = F(torch.cat(ss), (0, 0, 0, rows)).reshape(-1, block_n, g).transpose(1, 2).contiguous()
     return Head(w, q, sc, F(e8, (0, cols, 0, rows)), F(unit, (0, cols)))
+
+
+def whole_blocks(w, block_n: int = 64, rows: int = 0):
+    """
+    The rows a search over `w` covers, as the kernel needs them: (matrix, real rows). All of w, or its first `rows` when the
+    caller asks for a prefix; never a silent cut. The kernel scores rows in blocks of 16, so the matrix is filled up to a
+    multiple of 16 with copies of its last row: a copy ties with that row and the lower id wins, so a copy is never returned.
+    More rows than the seed stage holds (4096 * block_n) is an error: pass `rows` or a larger block_n.
+    """
+    import torch
+
+    n = min(rows, len(w)) if rows else len(w)
+    if n > SEED_BLOCK * block_n:
+        raise ValueError(f"{n} rows do not fit a kernel with block_n = {block_n} (at most {SEED_BLOCK * block_n}): ask for a prefix or a larger block_n")
+    w = w[:n]
+    return (torch.cat([w, w[-1:].expand(-n % SUB, -1)]) if n % SUB else w).contiguous(), n
+
+
+def fingerprint(w) -> str:
+    """Shape, type and two 64-bit sums over the bit patterns of BF16 weights: the same string on the CPU and on a GPU. The serving
+    gate uses it to tell whether the weights it replays with are the ones the server scored with."""
+    import torch
+
+    v = w.contiguous().view(torch.int16)
+    col = (torch.arange(v.shape[1], device=v.device) % 251 + 1)[None, :]
+    a = b = 0
+    for i in range(0, len(v), 4096):
+        c = v[i:i + 4096].to(torch.int64)
+        row = (torch.arange(i, i + len(c), device=v.device) % 65521 + 1)[:, None]
+        a, b = a + int(c.sum()), b + int((c * col * row).sum())
+    mask = (1 << 64) - 1
+    return f"{v.shape[0]}x{v.shape[1]}:{str(w.dtype).split('.')[-1]}:{a & mask:016x}:{b & mask:016x}"
 
 
 def unpack(h: Head):
@@ -144,7 +201,8 @@ def _kernels():
     import triton.language as tl
 
     @triton.jit
-    def head_prep(x_ptr, unit_ptr, x16_ptr, sum_ptr, norm_ptr, sx, K, G: tl.constexpr, GROUP: tl.constexpr, SLACK: tl.constexpr):
+    def head_prep(x_ptr, unit_ptr, x16_ptr, sum_ptr, norm_ptr, sx, K, G: tl.constexpr, GROUP: tl.constexpr, SLACK: tl.constexpr,
+                  X_LO: tl.constexpr, X_HI: tl.constexpr):
         # one program per row: FP16 activations (clamped to FP16's range), their sum per group, and their norm per group in
         # units of the uint8 error norms. The last column carries the FP32 slack and whatever the FP16 copy lost: ||x - x16||.
         m = tl.program_id(0)
@@ -165,6 +223,10 @@ def _kernels():
         tl.store(norm_ptr + m * 32 + G, (tl.sqrt(total + 1.0e-30) * SLACK + tl.sqrt(lost + 1.0e-30) * 1.0001) * tl.load(unit_ptr + G))
         for g in range(G + 1, 32):
             tl.store(norm_ptr + m * 32 + g, 0.0)
+        # outside the supported range (too small, too large, NaN: every comparison with NaN is false) the first column becomes
+        # infinite. Every token has a nonzero code there, so every bound of the row is infinite and every block is rescored
+        inside = (total >= X_LO) & (total <= X_HI)
+        tl.store(norm_ptr + m * 32, tl.where(inside, tl.load(norm_ptr + m * 32), float("inf")))
 
     @triton.jit
     def head_screen(x16_ptr, sum_ptr, norm_ptr, q_ptr, s_ptr, e_ptr, top_ptr, idx_ptr, ub_ptr, M, N, K, TILES, SUBS,
@@ -202,7 +264,7 @@ def _kernels():
         tl.store(ub_ptr + rows[:, None] * SUBS + subs[None, :], ub, mask=mm[:, None] & (subs < SUBS)[None, :])
 
     @triton.jit
-    def head_seed(x_ptr, w_ptr, norm_ptr, e_ptr, top_ptr, idx_ptr, floor_ptr, sx, TILES, N, K: tl.constexpr, G: tl.constexpr,
+    def head_seed(x_ptr, w_ptr, norm_ptr, e_ptr, top_ptr, idx_ptr, floor_ptr, seed_ptr, sx, TILES, N, K: tl.constexpr, G: tl.constexpr,
                   BLOCK: tl.constexpr, BK: tl.constexpr, FLOOR_SLACK: tl.constexpr):
         m = tl.program_id(0)
         offs = tl.arange(0, BLOCK)
@@ -216,15 +278,17 @@ def _kernels():
         delta = tl.load(norm_ptr + m * 32 + G) * tl.load(e_ptr + tok * 32 + G).to(tl.float32) * FLOOR_SLACK
         r = (score - delta).to(tl.bfloat16).to(tl.float32)
         tl.store(floor_ptr + m, r - tl.maximum(tl.abs(r) * 0.00390625, 1.0e-40))   # minus at least half a BF16 step
+        tl.store(seed_ptr + m, tok.to(tl.int32))
 
     @triton.jit
-    def head_rescore(x_ptr, w_ptr, ub_ptr, floor_ptr, best_ptr, tok_ptr, cnt_ptr, sx, SUBS, CHUNKS, K: tl.constexpr,
+    def head_rescore(x_ptr, w_ptr, ub_ptr, floor_ptr, seed_ptr, best_ptr, tok_ptr, cnt_ptr, sx, SUBS, CHUNKS, K: tl.constexpr,
                      CHUNK: tl.constexpr, SUB: tl.constexpr, BK: tl.constexpr):
         m = tl.program_id(0)
         c = tl.program_id(1)
         subs = c * CHUNK + tl.arange(0, CHUNK)
         # skipped only if provably below the floor: a NaN bound or floor compares false and the block is rescored
         below = tl.load(ub_ptr + m * SUBS + subs, mask=subs < SUBS, other=0.0) < tl.load(floor_ptr + m)
+        below = below & (subs != tl.load(seed_ptr + m) // SUB)            # the block of the screen's winner is rescored regardless
         hit = tl.where(below, 0, 1) * (subs < SUBS).to(tl.int32)
         count = tl.sum(hit, axis=0)
         best = float("-inf")
@@ -290,12 +354,16 @@ class TwoPassHead:
         self.top, self.idx = f(max_m, self.tiles), f(max_m, self.tiles, t=torch.int32)
         self.ub, self.floor = f(max_m, self.subs), f(max_m)
         self.best, self.tok, self.cnt = f(max_m, self.chunks), f(max_m, self.chunks, t=torch.int32), f(max_m, self.chunks, t=torch.int32)
-        self.out, self.score = f(max_m, t=torch.int32), f(max_m)
+        self.out, self.score, self.seed = f(max_m, t=torch.int32), f(max_m), f(max_m, t=torch.int32)
 
     @property
     def bytes_read(self) -> int:
         """Screening weights, scales and bounds per call (rescoring comes on top)."""
         return sum(t.numel() * t.element_size() for t in (self.h.q, self.h.s, self.h.e))
+
+    def full_scans(self, m: int) -> int:
+        """Rows of the last call (its first m) whose every block was rescored: rows outside the supported range, and hard rows."""
+        return int((self.cnt[:m].sum(1) == self.subs).sum())
 
     def __call__(self, x, prune: bool = True):
         """
@@ -311,15 +379,15 @@ class TwoPassHead:
             return self.out[:0]
         prep, screen, seed, rescore, pick = _kernels()
         h, g, sx = self.h, self.g, x.stride(0)
-        prep[(m,)](x, h.e_unit, self.x16, self.sum, self.norm, sx, k, G=g, GROUP=GROUP, SLACK=self.slack)
+        prep[(m,)](x, h.e_unit, self.x16, self.sum, self.norm, sx, k, G=g, GROUP=GROUP, SLACK=self.slack, X_LO=X_LO, X_HI=X_HI)
         screen[(self.tiles, -(-m // 16))](self.x16, self.sum, self.norm, h.q, h.s, h.e, self.top, self.idx, self.ub, m, self.n, k,
                                          self.tiles, self.subs, G=g, BN=self.block_n, SUB=SUB, GROUP=GROUP, BOUND_UP=BOUND_UP,
                                          num_warps=self.num_warps)
-        seed[(m,)](x, h.w, self.norm, h.e, self.top, self.idx, self.floor, sx, self.tiles, self.n, K=k, G=g, BLOCK=SEED_BLOCK,
+        seed[(m,)](x, h.w, self.norm, h.e, self.top, self.idx, self.floor, self.seed, sx, self.tiles, self.n, K=k, G=g, BLOCK=SEED_BLOCK,
                    BK=self.seed_bk, FLOOR_SLACK=self.floor_slack)
         if not prune:
             self.floor[:m] = float("-inf")
-        rescore[(m, self.chunks)](x, h.w, self.ub, self.floor, self.best, self.tok, self.cnt, sx, self.subs, self.chunks, K=k,
+        rescore[(m, self.chunks)](x, h.w, self.ub, self.floor, self.seed, self.best, self.tok, self.cnt, sx, self.subs, self.chunks, K=k,
                                  CHUNK=self.chunk, SUB=SUB, BK=self.rescore_bk)
         block = 1 << (self.chunks - 1).bit_length()
         pick[(m,)](self.best, self.tok, self.out, self.score, self.chunks, self.n, BLOCK=block)
