@@ -1,0 +1,32 @@
+kernel, batch 1: GATE PASS (0 prune errors on 20 batches)
+kernel, batch 16: GATE PASS (0 prune errors on 20 batches)
+kernel, batch 1: GATE PASS (0 prune errors on 20 batches)
+kernel, batch 16: GATE PASS (0 prune errors on 20 batches)
+
+retrieval-20261230-224417-d104a7  NVIDIA L4 (modal)  corpus 65536 x 384  data: SYNTHETIC
+closeness bits top-k method      exact certified   native      p95 fallback  traffic
+      0.0    4     1 seeded     16/16     0.000%   1.357%   2.980%     0.0%    0.15x
+      0.0    4     1 interval   16/16     0.000%  37.077%  47.710%     0.0%    0.51x
+      0.0    4    10 seeded     16/16     0.000%   5.711%   7.427%     0.0%    0.20x
+      0.0    4    10 interval   16/16     0.000%  61.737%  66.789%     0.0%    0.76x
+      0.0    8     1 seeded     16/16     0.000%   0.002%   0.003%     0.0%    0.26x
+      0.0    8     1 interval   16/16     0.001%   0.002%   0.005%     0.0%    0.26x
+      0.0    8    10 seeded     16/16     0.000%   0.024%   0.029%     0.0%    0.26x
+      0.0    8    10 interval   16/16     0.006%   0.031%   0.044%     0.0%    0.26x
+      0.8    4     1 seeded     16/16     0.000%   0.007%   0.009%     0.0%    0.14x
+      0.8    4     1 interval   16/16     0.000%   0.014%   0.015%     0.0%    0.14x
+      0.8    4    10 seeded     16/16     0.000%   0.015%   0.015%     0.0%    0.14x
+      0.8    4    10 interval   16/16     0.015%   0.000%   0.000%     0.0%    0.14x
+      0.8    8     1 seeded     16/16     0.000%   0.002%   0.003%     0.0%    0.26x
+      0.8    8     1 interval   16/16     0.001%   0.001%   0.003%     0.0%    0.26x
+      0.8    8    10 seeded     16/16     0.000%   0.015%   0.015%     0.0%    0.26x
+      0.8    8    10 interval   16/16     0.015%   0.000%   0.000%     0.0%    0.26x
+
+top-1 with the Triton kernel, corpus in BF16, 65536 rows
+closeness   M   bf16 us  two-pass us  speed-up  blocks re-scored
+      0.0   1     113.1         83.0     1.36x    1166.2 of 4096
+      0.0  16     242.2        344.0     0.70x    1146.1 of 4096
+      0.8   1     105.4         41.5     2.54x       5.0 of 4096
+      0.8  16     242.8         49.2     4.94x       4.9 of 4096
+SYNTHETIC corpus: planted neighbours at the given cosine. It is not evidence about any real embedding set.
+GATE PASS

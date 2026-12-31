@@ -1,0 +1,6 @@
+headcheck-20261230-224101-54c63c: 4096 rows from synthetic head 32768x1024, seed 0
+  prune errors 0, invalid ids 0
+  other scorers of the same formula: cuBLAS FP32->BF16 0 rows differ, torch BF16 head 0, tree-sum reference 0 of 64
+  rescored 16-token blocks per row: mean 1.0 of 2048 (0.049%), p50/p90/p99/max 1/1/1/1
+  first pass reads 0.018 GB instead of 0.067 GB
+GATE PASS

@@ -1,0 +1,23 @@
+M=1  GATE PASS: the 50 tokens of the timed batches equal the kernel's own full scan
+M=1  r0 bf16            280.3 us    1502 MHz 74 C   72.2 W
+M=1  r0 two-pass         45.2 us    1650 MHz 78 C   72.3 W
+M=1  per call bf16         p50   284.7  p95   299.0  p99   304.1  max   307.2 us   same token as bf16 50/50
+M=1  per call two-pass     p50    47.1  p95    59.4  p99    63.5  max    68.6 us   same token as bf16 50/50
+M=8  GATE PASS: the 400 tokens of the timed batches equal the kernel's own full scan
+M=8  r0 bf16            290.8 us    1605 MHz 76 C   72.1 W
+M=8  r0 two-pass         48.3 us    1553 MHz 80 C   72.1 W
+M=8  per call bf16         p50   294.9  p95   303.1  p99   308.2  max   319.5 us   same token as bf16 400/400
+M=8  per call two-pass     p50    47.1  p95    56.3  p99    58.4  max    72.7 us   same token as bf16 400/400
+
+headbench-20261230-224105-7a360d  NVIDIA L4 (modal)  head 32768 x 1024  synthetic head 32768x1024, seed 0
+first pass reads 0.018 GB, the BF16 head 0.067 GB
+ M impl           us/call     range over rounds   vs bf16     saved   per call p50 / p95 / p99 (us)   same token
+ 1 bf16             280.3        [280.3, 280.3]     1.00x      0.0     284.7 /   299.0 /   304.1   50/50
+ 1 two-pass          45.2          [45.2, 45.2]     6.20x    235.1      47.1 /    59.4 /    63.5   50/50
+ 8 bf16             290.8        [290.8, 290.8]     1.00x      0.0     294.9 /   303.1 /   308.2   400/400
+ 8 two-pass          48.3          [48.3, 48.3]     6.02x    242.6      47.1 /    56.3 /    58.4   400/400
+graphics clock 1502 to 1650 MHz (not locked), highest temperature 80 C
+SYNTHETIC head and states: this checks the plumbing and says nothing about a real model.
+us/call is the median over rounds. marlin-fp8 and marlin-int4 are approximate heads: they may pick another token.
+GATE PASS: every timed batch gave the tokens of the kernel's own full scan
+21 s

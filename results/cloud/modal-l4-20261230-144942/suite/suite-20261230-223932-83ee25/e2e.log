@@ -1,0 +1,23 @@
+e2e-stock-20261230-224449-b5e75b valid  TTFT p50 31.6 ms  TPOT p50 6.095 ms  step 6.092 ms  611 tok/s  KV 155136  head rows None of 1024 tokens, fallbacks None  correct 0/16
+e2e-two-pass-20261230-224718-209492 valid  TTFT p50 38.1 ms  TPOT p50 5.176 ms  step 5.158 ms  703 tok/s  KV 154112  head rows 1024 of 1024 tokens, fallbacks 0  correct 0/16
+e2e-two-pass-verify-20261230-224830-6af81b valid  TTFT p50 46.6 ms  TPOT p50 8.688 ms  step 8.733 ms  432 tok/s  KV 154112  head rows 1024 of 1024 tokens, fallbacks 0  correct 0/16  verify: 0 of 1024 compared tokens differ
+e2egate-20261230-224940-56c12a: check A (a number, not a gate): 0 of 1024 compared tokens differ from vLLM's own head (0.0000%)
+e2egate-20261230-224940-56c12a: check B: GATE PASS: no token differs from vLLM's own head, so there is nothing to replay [two-pass, e2e-two-pass-verify-20261230-224830-6af81b]
+
+e2e-20261230-224449-bc5bc9  NVIDIA L4 (modal)  Qwen/Qwen3-0.6B  vLLM 0.35.0  16 requests of gsm8k_200.jsonl, closed loop, concurrency 4, up to 64 tokens
+arm               runs  TTFT p50  TTFT p95  TPOT p50  TPOT p95  step ms   tok/s  KV tokens   tokens from the arm's head
+stock                1      31.6      42.7     6.095     6.141    6.092     611     155136   
+two-pass             1      38.1      40.5     5.176     5.234    5.158     703     154112   every token (1024 head rows, 1024 tokens), 0 steps fell back
+two-pass against stock: TPOT p50 -15.1%, TPOT p95 -14.8%, TTFT p50 +20.8%, decode step -15.3%, tokens/s +15.1%
+  ONE run per arm: the run-to-run spread is unknown, so treat these changes as indications only
+answers with identical text: stock against two-pass 16 of 16
+  (batches form differently from run to run, so texts differ between two runs of the SAME arm too)
+answers scored against the reference number (16 questions; a text without a final 'Answer:' counts as wrong)
+run                             correct   share  no answer  cut at limit   against stock round 0: only it wrong / only this run wrong (sign test p)
+stock round 0                  0 of 16      0.0%         16            16   
+two-pass round 0               0 of 16      0.0%         16            16   0 / 0 (p = 1.00)
+two-pass verify                0 of 16      0.0%         16            16   0 / 0 (p = 1.00)
+verify run (two-pass): 0 of 1024 compared tokens differ from vLLM's own head (0.0000%)
+  compared: all 1024 generated tokens, plus one discarded step for each of the 0 requests that stopped before the token limit
+  check B, the gate (e2egate-20261230-224940-56c12a): GATE PASS: no token differs from vLLM's own head, so there is nothing to replay
+graphics clock 1938 to 1990 MHz (not locked)
