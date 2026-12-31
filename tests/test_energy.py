@@ -30,7 +30,7 @@ def test_energy_is_watts_times_seconds_per_token_and_per_correct_answer(tmp_path
 def test_energy_leaves_out_verify_runs_invalid_runs_and_runs_on_battery(tmp_path):
     recs = [e2e("stock", 100.0, 10.0, 1000, 50), e2e("two-pass", 100.0, 9.0, 1000, 50, verify=True), e2e("two-pass", 100.0, 9.0, 1000, 50, valid=False),
             e2e("two-pass", 100.0, 9.0, 1000, 50, ac_online_min=0), e2e("two-pass", None, 9.0, 1000, 50)]
-    series = energy.load([write(tmp_path / "e2e.jsonl", recs)])
+    series, _ = energy.load([write(tmp_path / "e2e.jsonl", recs)])
     assert [r["arm"] for r in series["s1"]] == ["stock"]
 
 

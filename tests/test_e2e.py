@@ -120,13 +120,82 @@ def _verify_run(tmp_path, cases, differ, model="m/Tiny", arm="two-pass", weights
     saved = [{"m": 4, "row": i, "x": x, "ours": order[i][pick[0]], "ref": order[i][pick[1]], "ref_logits": (1.0, 1.0)} for i, pick in enumerate(cases)]
     if saved:
         torch.save(saved, raw / "mismatches.pt")
-    (raw / "head_stats.json").write_text(json.dumps({"verify_mismatches": differ}))
+    from tpc.head.kernel import fingerprint
+
+    (raw / "head_stats.json").write_text(json.dumps({"verify_mismatches": differ, "kernel_verify_mismatches": 0, "weights_fingerprint": fingerprint(w)}))
     cache = tmp_path / "states.pt"
     if weights:
         torch.save({"w": w, "src": f"{model}, test"}, cache)
     rec = {"run_id": "e2e-two-pass-verify-test", "arm": arm, "model": "m/Tiny", "verify": True, "valid": True, "verify_rows": 1000,
-           "verify_mismatches": differ}
+           "head_rows": 1000, "verify_mismatches": differ, "kernel_verify_rows": 1000, "kernel_verify_mismatches": 0}
     return rec, cache, raw, tmp_path / "gates.jsonl"
+
+
+def test_gate_is_not_run_without_comparisons_or_counters(tmp_path, capsys):
+    """A record that says "valid verify run" with zero compared rows and an empty raw directory once passed (audit of 2026-12-30)."""
+    r = {"run_id": "x", "arm": "two-pass", "model": "m", "verify": True, "valid": True, "output_tokens": 100, "head_rows": 100,
+         "verify_rows": 0, "verify_mismatches": 0}
+    assert run.gate(r, raw=tmp_path, out=tmp_path / "g.jsonl")["gate"] == "NOT RUN"
+    rec, cache, raw, out = _verify_run(tmp_path, [], differ=0)
+    assert run.gate({**rec, "verify_rows": 999}, cache, raw, out)["gate"] == "NOT RUN"            # one head row was not compared
+    (raw / "head_stats.json").unlink()
+    assert run.gate(rec, cache, raw, out)["gate"] == "NOT RUN"                                    # the plugin's counters are gone
+    assert "GATE PASS" not in capsys.readouterr().out
+
+
+def test_gate_fails_when_pruning_changed_the_kernels_token(tmp_path, capsys):
+    rec, cache, raw, out = _verify_run(tmp_path, [], differ=0)
+    g = run.gate({**rec, "kernel_verify_mismatches": 1}, cache, raw, out)
+    assert g["gate"] == "FAIL" and "pruning changed" in g["why"]
+    assert run.gate({**rec, "draft_kernel_mismatches": 2}, cache, raw, out)["gate"] == "FAIL"     # the draft model's head counts too
+    assert run.gate({**rec, "kernel_verify_rows": 900}, cache, raw, out)["gate"] == "NOT RUN"     # not every row went through the full kernel
+    assert run.gate(rec, cache, raw, out)["gate"] == "PASS"
+    assert "0 of 1000 rows" in capsys.readouterr().out
+
+
+def test_gate_fails_on_head_weights_that_are_not_the_served_ones(tmp_path, capsys):
+    import torch
+
+    rec, cache, raw, out = _verify_run(tmp_path, [(0, 1)], differ=1)
+    d = torch.load(cache)
+    d["w"][7, 3] += 0.5                                              # same model name, other numbers
+    torch.save(d, cache)
+    g = run.gate(rec, cache, raw, out)
+    assert g["gate"] == "FAIL" and "not the ones the server scored with" in g["why"]
+
+
+def test_series_gate_and_the_report_after_a_failed_gate(tmp_path, monkeypatch, capsys):
+    import json
+
+    base = {"series": "s", "kind": "e2e", "valid": True, "gpu_name": "g", "platform": "p", "model": "m", "vllm": "0", "requests": 1, "mode": "closed",
+            "concurrency": 1, "max_tokens": 8, "ttft_ms_p50": 1.0, "ttft_ms_p95": 1.0, "tpot_ms_p95": 1.0, "step_ms_median": 1.0, "tokens_per_s": 1.0,
+            "kv_cache_tokens": 1, "answers": {}, "head_rows": None, "two_pass_steps": 1, "fallback_steps": 0, "clock_locked_mhz": None}
+    rows = [{**base, "run_id": "a", "arm": "stock", "verify": False, "round": 0, "tpot_ms_p50": 2.0},
+            {**base, "run_id": "b", "arm": "two-pass", "verify": False, "round": 0, "tpot_ms_p50": 1.0},
+            {**base, "run_id": "v", "arm": "two-pass", "verify": True, "round": -1, "tpot_ms_p50": 1.0, "verify_rows": None, "verify_mismatches": 0}]
+    gate = lambda verdict: {"v": {"run_id": "g1", "kind": "e2e_verify_gate", "source_run": "v", "gate": verdict, "why": ""}}     # noqa: E731
+    assert run.series_gate(rows, gate("PASS"))[0] == "PASS" and run.series_gate(rows, gate("FAIL"))[0] == "FAIL"
+    assert run.series_gate(rows, {})[0] == "NONE" and run.series_gate(rows[:2], gate("PASS"))[0] == "NONE"      # no verify run: not gated
+    out, gates = tmp_path / "e2e.jsonl", tmp_path / "gates.jsonl"
+    out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(run, "OUT", out)
+    monkeypatch.setattr(run, "GATES", gates)
+    for verdict, shown in (("FAIL", False), ("PASS", True)):
+        gates.write_text(json.dumps(gate(verdict)["v"]) + "\n")
+        run.report("s")
+        said = capsys.readouterr().out
+        assert ("TPOT p50 -50.0%" in said) is shown and (("not compared, the gate of this series failed" in said) is not shown)
+    gates.write_text("")
+    run.report("s")
+    assert "NO PASSING GATE IN THIS SERIES" in capsys.readouterr().out
+
+
+def test_step_statistic_keeps_the_measured_window_only(tmp_path):
+    import json
+
+    p = tmp_path / "steps.jsonl"
+    p.write_text("".join(json.dumps({"n": 8, "tokens": 8, "t": float(t), "period_ms": 10.0 + t, "after_flush": False}) + "\n" for t in range(10)))
+    assert len(run.decode_steps(p, 8)) == 9 and run.decode_steps(p, 8, (4.0, 7.0)) == [15.0, 16.0, 17.0]
 
 
 def test_gate_passes_when_every_differing_token_is_the_pinned_scorers(tmp_path, capsys):
@@ -331,7 +400,8 @@ def test_accept_keeps_all_drafts_then_adds_one_and_stops_at_the_first_wrong_one(
 
 
 def test_gate_fails_when_the_acceptance_rule_disagrees_with_vllm(tmp_path, capsys):
-    r = {"run_id": "x", "arm": "two-pass", "model": "m", "verify": True, "valid": True, "verify_rows": 10, "verify_mismatches": 0,
+    r = {"run_id": "x", "arm": "two-pass", "model": "m", "verify": True, "valid": True, "verify_rows": 10, "head_rows": 10, "verify_mismatches": 0,
          "spec_rows": 10, "spec_struct_mismatches": 1}
+    (tmp_path / "head_stats.json").write_text("{}")
     g = run.gate(r, raw=tmp_path, out=tmp_path / "g.jsonl")
     assert g["gate"] == "FAIL" and "acceptance rule" in g["why"]

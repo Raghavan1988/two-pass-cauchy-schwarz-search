@@ -7,6 +7,8 @@ nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
                              order and can round a near-tie the other way; verify runs count such tokens and replay each one
                              (docs/METHOD.md, "The serving gate")
   TPC_HEAD=two-pass-target   the same, but a draft model (speculative decoding) keeps vLLM's own head: separates the two effects
+  TPC_HEAD=two-pass-draft    the other half: only the draft model's head is the two-pass head, the target keeps vLLM's own. With
+                             the two arms above it shows whether the two effects add up
   TPC_HEAD=marlin-int4       comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest 4-bit copy of the head
                              (groups of 128, no calibration), then argmax. It may pick another token
   TPC_HEAD=marlin-int4-gptq  comparison arm, not exact: the same kernel and layout over a calibrated 4-bit copy (GPTQ on captured
@@ -53,7 +55,7 @@ REPO = Path(__file__).resolve().parents[3]
 VLLM = "0.35.0"                   # the plugin replaces four methods of two internal classes: checked against this version only
 MAX_M = 64                        # rows per step the head's buffers hold; a larger step takes vLLM's own path
 EVERY = 200                       # steps between writes of the stats file in a timed run
-MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
+MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "two-pass-draft": "two-pass", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
 CASES = 64                        # differing tokens saved for offline replay; no more are added once this many are held
 
 
@@ -131,11 +133,17 @@ def accept(tokens, cu_num_logits, draft_sampled, width: int):
 
 def eligible(runner, hidden_states, batch, grammar) -> bool:
     """True if the head may take this step: a head is loaded, and every request is plain greedy with nothing applied to the logits."""
-    from vllm.v1.worker.gpu.sample.sampler import Sampler
-
-    s, head = runner.sampler, runner._head
+    head = runner._head
     if head is None or hidden_states.dtype != head.h.w.dtype or hidden_states.shape[-1] != head.k:
         return False
+    return greedy(runner, batch, grammar)
+
+
+def greedy(runner, batch, grammar) -> bool:
+    """Every request of the step is plain greedy with nothing applied to the logits, and the step fits the kernel's buffers."""
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+    s = runner.sampler
     if (grammar is not None or runner.batch_sharder is not None or runner.masked_token_ids is not None or type(s) is not Sampler
             or batch.num_reqs == 0 or batch.num_reqs > MAX_M
             or (batch.logits_indices.shape[0] != batch.num_reqs if batch.num_draft_tokens == 0 else not spec_ok(runner, batch))
@@ -163,7 +171,7 @@ def register() -> None:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    from tpc.head.kernel import TwoPassHead
+    from tpc.head.kernel import TwoPassHead, fingerprint
 
     if vllm.__version__.split("+")[0] != VLLM:
         raise RuntimeError(f"two-pass head: written for vLLM {VLLM}, found {vllm.__version__}. Unset TPC_HEAD to serve without it")
@@ -179,6 +187,7 @@ def register() -> None:
     load_model, sample, replaced = GPUModelRunner.load_model, GPUModelRunner.sample, GPUModelRunner.on_target_weights_replaced
     sample_draft = DraftModelSpeculator.sample_draft
     draft_too = asked != "two-pass-target" and mode in ("two-pass", "bf16")
+    target_off = asked == "two-pass-draft"                               # the target keeps vLLM's head; only the draft model's changes
 
     def build(w):
         head = TwoPassHead(w, max_m=MAX_M) if mode == "two-pass" else Baseline(mode, w)
@@ -193,13 +202,20 @@ def register() -> None:
         if (self.lora_config is not None or getattr(self.model.lm_head, "bias", None) is not None or w.dtype != torch.bfloat16
                 or w.shape[0] != self.vocab_size or proc.scale != 1.0 or proc.soft_cap is not None):
             raise RuntimeError(f"two-pass head: unsupported lm_head {tuple(w.shape)} {w.dtype} (or LoRA, a bias, scaled logits)")
-        with torch.inference_mode():
-            self._head = build(w.data)
-        self._head_stats = {"head": mode, "two_pass_steps": 0, "two_pass_rows": 0, "fallback_steps": 0, "verify": verify,
+        if not target_off:
+            with torch.inference_mode():
+                self._head = build(w.data)
+        self._head_stats = {"head": mode, "target_stock_steps": 0 if target_off else None, "two_pass_steps": 0, "two_pass_rows": 0, "fallback_steps": 0, "verify": verify,
                             "verify_rows": 0 if verify else None, "verify_mismatches": 0 if verify else None,
                             "spec_steps": 0, "spec_rows": 0, "spec_struct_mismatches": 0 if verify else None,
                             "draft_head": False, "draft_traced_calls": 0, "draft_fallback_calls": 0,
-                            "draft_verify_rows": None, "draft_verify_mismatches": None}
+                            "draft_verify_rows": None, "draft_verify_mismatches": None,
+                            # a verify run of the two-pass head also rescores every row with every block (prune=False): the
+                            # kernel's own reference, on the same state, weights and batch
+                            "kernel_verify_rows": 0 if verify and mode == "two-pass" else None,
+                            "kernel_verify_mismatches": 0 if verify and mode == "two-pass" else None,
+                            "draft_kernel_mismatches": None,
+                            "weights_fingerprint": fingerprint(w.data) if verify else None}
         sp = self.speculator
         if isinstance(sp, DraftModelSpeculator) and draft_too:
             dw, dproc = sp.model.lm_head.weight, sp.model.logits_processor
@@ -209,12 +225,18 @@ def register() -> None:
             with torch.inference_mode():
                 sp._tpc_head = build(dw.data)
             sp._tpc_stats = self._head_stats
-            sp._tpc_rows, sp._tpc_bad = (torch.zeros((), dtype=torch.int64, device=dw.device) for _ in range(2))
+            sp._tpc_rows, sp._tpc_bad, sp._tpc_kbad = (torch.zeros((), dtype=torch.int64, device=dw.device) for _ in range(3))
             self._head_stats["draft_head"] = True
             log.info("%s head active on the draft model too: %s", mode, tuple(dw.shape))
         torch.cuda.empty_cache()                                    # packing leaves large free blocks: give them back before the KV cache is sized
         self._head_cases = []
         self._head_bad = torch.zeros((), dtype=torch.int64, device=w.device)
+        self._head_kbad, self._kernel_cases = torch.zeros((), dtype=torch.int64, device=w.device), []
+        if target_off:
+            if not self._head_stats["draft_head"]:
+                raise RuntimeError("TPC_HEAD=two-pass-draft needs a draft model (--speculative-config with method draft_model)")
+            log.info("two-pass head on the draft model only: the target keeps vLLM's own head")
+            return out
         log.info("%s head active: reads %.3f GB per step instead of %.3f GB%s", mode, self._head.bytes_read / 1e9, w.numel() * 2 / 1e9,
                  "" if mode == "two-pass" else " (COMPARISON ARM)")
         return out
@@ -224,6 +246,8 @@ def register() -> None:
         sp = getattr(self, "speculator", None)
         if verify and getattr(sp, "_tpc_head", None) is not None:
             st["draft_verify_rows"], st["draft_verify_mismatches"] = int(sp._tpc_rows), int(sp._tpc_bad)
+            if mode == "two-pass":
+                st["draft_kernel_mismatches"] = int(sp._tpc_kbad)
         if stats_path and (force or verify or (st["two_pass_steps"] + st["fallback_steps"]) % EVERY == 0):
             tmp = Path(stats_path + ".tmp")
             tmp.write_text(json.dumps(st) + "\n")
@@ -237,6 +261,11 @@ def register() -> None:
 
     def patched_sample(self, hidden_states, input_batch, grammar_output):
         st = self._head_stats
+        if target_off:                                               # vLLM's own path; the counters are written as in a timed arm
+            st["target_stock_steps"] += 1
+            if verify or st["target_stock_steps"] % EVERY == 0 or not greedy(self, input_batch, grammar_output):
+                flush(self, force=True)
+            return sample(self, hidden_states, input_batch, grammar_output)
         if not eligible(self, hidden_states, input_batch, grammar_output):
             st["fallback_steps"] += 1
             if verify:
@@ -279,6 +308,16 @@ def register() -> None:
                 st["spec_struct_mismatches"] += 0 if same else 1
             else:
                 ref = theirs.sampled_token_ids[:, 0]
+            if mode == "two-pass":                                   # did pruning change the kernel's result? Every row, every step
+                x = hidden_states[input_batch.logits_indices]
+                full = self._head(x, prune=False).to(torch.int64)
+                off = (full != tokens).nonzero()[:, 0].tolist()
+                self._head_kbad += len(off)
+                st["kernel_verify_rows"] += rows
+                st["kernel_verify_mismatches"] = int(self._head_kbad)
+                if off and stats_path and len(self._kernel_cases) < CASES:
+                    self._kernel_cases += [{"m": len(x), "row": i, "x": x.cpu(), "pruned": int(tokens[i]), "full": int(full[i])} for i in off]
+                    torch.save(self._kernel_cases, Path(stats_path).with_name("kernel_mismatches.pt"))
             wrong = (ref != tokens).nonzero()[:, 0].tolist()
             self._head_bad += len(wrong)
             st["verify_rows"] += rows
@@ -312,6 +351,8 @@ def register() -> None:
         if verify:
             self._tpc_rows += hidden_states.shape[0]
             self._tpc_bad += (sample_draft(self, *args) != tokens).sum()
+            if mode == "two-pass":
+                self._tpc_kbad += (head(hidden_states, prune=False).to(torch.int64) != tokens).sum()
         return tokens
 
     DraftModelSpeculator.sample_draft = patched_draft

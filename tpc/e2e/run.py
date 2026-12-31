@@ -6,6 +6,7 @@ End-to-end latency and answer accuracy of vLLM 0.35.0 with different output head
   two-pass-target  the same with TPC_HEAD=two-pass-target, for runs with a draft model (--serve-args '--speculative-config ...'):
                                                    the two-pass head on the target model only; the draft model keeps vLLM's
                                                    head. `two-pass` replaces both, so the pair separates the two effects
+  two-pass-draft   the other half, TPC_HEAD=two-pass-draft: the two-pass head on the draft model only, vLLM's own head on the target
   marlin-int4   the same with TPC_HEAD=marlin-int4 comparison arm, not exact: vLLM's Marlin INT4 GEMM over a round-to-nearest
                                                    4-bit copy of the head, through the same plugin shortcut. It may pick
                                                    another token, which is why its answers are scored
@@ -71,7 +72,7 @@ from tpc.e2e import score
 
 OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
-HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
+HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
 PINNED = ("two-pass", "two-pass-target")                                   # arms that promise the pinned native scorer's token: Check B gates them
 GATES = RESULTS / "e2e_replay.jsonl"
@@ -79,11 +80,14 @@ METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p
            ("tokens_per_s", "tokens/s"))
 
 
-def decode_steps(path: Path, batch: int) -> list[float]:
-    """Step periods (ms) of pure decode steps at the full batch that follow another one."""
+def decode_steps(path: Path, batch: int, window: tuple[float, float] | None = None) -> list[float]:
+    """Step periods (ms) of pure decode steps at the full batch that follow another one. `window`: only steps submitted between
+    these two readings of time.monotonic(), the clock of the step timer: the measured requests, without the warm-up."""
     if not path.exists():
         return []
     rows = [json.loads(x) for x in path.read_text().splitlines()]
+    if window is not None:
+        rows = [r for r in rows if window[0] <= r["t"] <= window[1]]
     ok = [r["n"] == batch and r["tokens"] == batch for r in rows]
     return [r["period_ms"] for i, r in enumerate(rows) if i and ok[i] and ok[i - 1] and not r["after_flush"] and r["period_ms"] is not None]
 
@@ -122,7 +126,7 @@ def _stats(path: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, verify: bool = False) -> dict:
+def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, verify: bool = False, series_gate: str | None = None) -> dict:
     from tpc.e2e import client, server
 
     rid = run_id(f"e2e-{arm}" + ("-verify" if verify else ""))
@@ -139,9 +143,9 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
         client.close_out(url)                                        # the plugin writes its counters: all of it so far is warm-up
         warm = _stats(stats)
         with Monitor() as mon:
-            t0 = time.perf_counter()
+            t0, m0 = time.perf_counter(), time.monotonic()
             recs, wall = client.replay(url, items, a.concurrency, a.mode, a.max_tokens)
-            t1 = time.perf_counter()
+            t1, m1 = time.perf_counter(), time.monotonic()
         client.close_out(url)                                        # and again: the counters now cover every measured step
         time.sleep(1.0)
     gold = {it["id"]: it["gold"] for it in items if it.get("gold") is not None}
@@ -156,17 +160,19 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     st = _stats(stats)
     window = {k: st[k] - (warm.get(k) or 0) if st.get(k) is not None else None
               for k in ("two_pass_steps", "two_pass_rows", "fallback_steps", "verify_rows", "verify_mismatches", "spec_steps", "spec_rows",
-                        "spec_struct_mismatches", "draft_verify_rows", "draft_verify_mismatches")}
+                        "spec_struct_mismatches", "draft_verify_rows", "draft_verify_mismatches", "kernel_verify_rows",
+                        "kernel_verify_mismatches", "draft_kernel_mismatches")}
     if window["fallback_steps"]:
         window["fallback_steps"] -= 1                                # the closing request itself
-    period = decode_steps(steps, a.concurrency)
+    period = decode_steps(steps, a.concurrency, (m0, m1))
     tokens = sum(r["completion_tokens"] or 0 for r in recs)
     kv = re.search(r"GPU KV cache size: ([\d,]+) tokens", log.read_text(errors="replace"))
     power = mon.summary(t0, t1)
     why = [w for bad, w in ((len(good) != len(recs), f"{len(recs) - len(good)} requests failed"),
                             (not verify and bool(power.get("on_battery_samples")),          # a verify run is not timed: battery does not matter
                              f"on battery for {power.get('on_battery_samples')} of {power['monitor_samples']} samples: the timing is not evidence"),
-                            (bool(head) and not window["two_pass_rows"], f"the {arm} server never used its head")) if bad]
+                            (bool(head) and arm != "two-pass-draft" and not window["two_pass_rows"], f"the {arm} server never used its head"),
+                            (arm == "two-pass-draft" and not st.get("draft_head"), "the two-pass-draft server has no two-pass head on its draft model")) if bad]
     ttft, tpot = [r["ttft_ms"] for r in good], [r["tpot_ms"] for r in good if r["tpot_ms"] is not None]     # empty when every request failed
     rec = {"run_id": rid, "series": series, "kind": "e2e", "arm": arm, "head": st.get("head") or ("stock" if not head else arm), "verify": verify,
            "round": rnd, "valid": not why, "why_invalid": why, "model": a.model, "requests": len(recs), "concurrency": a.concurrency, "mode": a.mode,
@@ -183,6 +189,11 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
            "spec_steps": window["spec_steps"], "spec_rows": window["spec_rows"], "spec_struct_mismatches": window["spec_struct_mismatches"],
            "draft_head": st.get("draft_head"), "draft_traced_calls": st.get("draft_traced_calls"), "draft_fallback_calls": st.get("draft_fallback_calls"),
            "draft_verify_rows": window["draft_verify_rows"], "draft_verify_mismatches": window["draft_verify_mismatches"],
+           "kernel_verify_rows": window["kernel_verify_rows"] if verify else None,
+           "kernel_verify_mismatches": window["kernel_verify_mismatches"] if verify else None,
+           "draft_kernel_mismatches": window["draft_kernel_mismatches"] if verify else None,
+           "weights_fingerprint": st.get("weights_fingerprint"), "step_window": "measured requests only",
+           "series_gate": series_gate,                                # verdict of this series' gate when the timed run started (None: no gate)
            "scored": len(scored), "correct": sum(r["correct"] for r in scored), "no_answer": sum(r["answer"] is None for r in scored),
            "length_stops": sum(r["finish_reason"] == "length" for r in recs),
            "stops_at_limit": sum(r["finish_reason"] == "stop" and r["completion_tokens"] >= limit.get(r["id"], 1 << 30) for r in recs), "wrong_ids": [r["id"] for r in scored if not r["correct"]],
@@ -194,6 +205,8 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
           f"step {step} ms  {rec['tokens_per_s']:.0f} tok/s  KV {rec['kv_cache_tokens']}  head rows {rec['head_rows']} of {tokens} tokens, "
           f"fallbacks {rec['fallback_steps']}{acc}"
           + (f"  verify: {rec['verify_mismatches']} of {rec['verify_rows']} compared tokens differ" if verify else "")
+          + (f"  pruned against the full kernel: {rec['kernel_verify_mismatches']} of {rec['kernel_verify_rows']} rows differ"
+             if verify and rec["kernel_verify_rows"] is not None else "")
           + (f"  draft steps {rec['spec_steps']}, rows {rec['spec_rows']}, draft head {rec['draft_head']}" if rec["spec_steps"] else "")
           + (f", draft tokens that differ {rec['draft_verify_mismatches']} of {rec['draft_verify_rows']}, acceptance-rule mismatches "
              f"{rec['spec_struct_mismatches']}" if verify and rec["spec_steps"] else ""), flush=True)
@@ -209,18 +222,25 @@ def run(a) -> int:
         raise SystemExit(f"unknown arm(s) {unknown}: timed arms are {list(HEAD)}, verify arms are those except stock")
     series = run_id("e2e")
     items = [json.loads(x) for x in trace.read_text().splitlines()][:a.requests]
-    ok, checked = True, []
+    ok, checked, verdict = True, [], None
+    if checks:                                                       # gate before speed: the verify runs and their gate come first
+        with gpu_lock():
+            for arm in checks:
+                v = one(a, arm, series, -1, items, trace, verify=True)
+                ok &= v["valid"]
+                checked.append(v)
+        for v in checked:                                            # on the CPU, between the verify servers and the timed ones
+            if v["arm"] in PINNED:
+                verdict = "PASS" if gate(v, a.cache)["gate"] == "PASS" and verdict in (None, "PASS") else "FAIL"
+        ok &= verdict in (None, "PASS")
+        if not ok:
+            report(series)
+            print("The verify runs or their gate did not pass: no timed run was started.", flush=True)
+            return 1
     with gpu_lock(), locked_clock(a.clock):
         for rnd in range(a.rounds):
             for arm in order(arms, rnd):
-                ok &= one(a, arm, series, rnd, items, trace)["valid"]
-        for arm in checks:
-            v = one(a, arm, series, -1, items, trace, verify=True)
-            ok &= v["valid"]
-            checked.append(v)
-    for v in checked:                                                # on the CPU, after the servers, the GPU lock and the clock pin
-        if v["arm"] in PINNED:
-            ok &= gate(v, a.cache)["gate"] == "PASS"
+                ok &= one(a, arm, series, rnd, items, trace, series_gate=verdict)["valid"]
     report(series)
     return int(not ok)
 
@@ -310,7 +330,23 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
         return done("NOT RUN", f"{r['arm']} does not promise the pinned scorer's token: its count against vLLM's head is the result")
     if not r.get("verify") or not r.get("valid", True) or r.get("verify_rows") is None or r.get("verify_mismatches") is None:
         return done("NOT RUN", "not a valid verify run with complete counters")
+    if not r["verify_rows"] or r["verify_rows"] != r.get("head_rows"):
+        return done("NOT RUN", f"{r['verify_rows']} rows were compared and the head produced {r.get('head_rows')}: every head row must be "
+                               "compared, and there must be at least one")
+    if not (raw / "head_stats.json").exists():
+        return done("NOT RUN", f"the plugin's counters of the run are missing ({raw / 'head_stats.json'})")
     whole = _stats(raw / "head_stats.json")
+    g.update(kernel_compared=r.get("kernel_verify_rows"), kernel_differ=r.get("kernel_verify_mismatches"),
+             draft_kernel_differ=r.get("draft_kernel_mismatches"), weights_fingerprint=whole.get("weights_fingerprint"))
+    kernel = "the full-kernel comparison was not recorded for this run (a record made before that comparison existed)"
+    if r.get("kernel_verify_rows") is not None:                      # pruned against unpruned, same state, weights and batch: every row
+        bad = max(whole.get("kernel_verify_mismatches") or 0, r["kernel_verify_mismatches"] or 0) + max(whole.get("draft_kernel_mismatches") or 0, r.get("draft_kernel_mismatches") or 0)
+        if r["kernel_verify_rows"] != r["verify_rows"]:
+            return done("NOT RUN", f"{r['kernel_verify_rows']} rows were compared with the full kernel, {r['verify_rows']} with vLLM's head")
+        if bad:
+            return done("FAIL", f"pruning changed the kernel's token in {bad} rows (target and draft heads, whole run): "
+                                f"{raw / 'kernel_mismatches.pt'} holds the target head's cases")
+        kernel = f"pruning changed the kernel's token in 0 of {r['kernel_verify_rows']} rows"
     g.update(spec_rows=r.get("spec_rows"), spec_struct_mismatches=whole.get("spec_struct_mismatches", r.get("spec_struct_mismatches")),
              draft_differ=r.get("draft_verify_mismatches"), draft_compared=r.get("draft_verify_rows"))
     if g["spec_struct_mismatches"]:
@@ -322,12 +358,18 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
     cases = torch.load(path, map_location="cpu") if path.exists() else []
     g.update(differ_whole_run=total, cases_saved=len(cases), covered=len(cases) >= total)
     if total == 0 and not cases:
-        return done("PASS", "no token differs from vLLM's own head, so there is nothing to replay")
+        return done("PASS", f"no token differs from vLLM's own head, so there is nothing to replay; {kernel}")
     w, why = _weights(cache, r["model"])
     if w is None:
         return done("FAIL" if not g["covered"] else "NOT RUN",
                     (f"NOT FULLY COVERED: {total} tokens differ and {len(cases)} cases were saved; and " if not g["covered"] else "") + why)
     g["weights"] = w[1]
+    if g["weights_fingerprint"]:
+        from tpc.head.kernel import fingerprint
+
+        mine = fingerprint(w[0])
+        if mine != g["weights_fingerprint"]:
+            return done("FAIL", f"the head weights of the replay ({mine}) are not the ones the server scored with ({g['weights_fingerprint']})")
     for n, c in enumerate(cases):
         rec = replay_case(c, w[0])
         g["cases_replayed"] += 1
@@ -340,7 +382,7 @@ def gate(r: dict, cache=None, raw: Path | None = None, out: Path | None = None) 
     said = f"the head equals the pinned native scorer in {g['equal_pinned']} of {len(cases)} replayed cases"
     if not g["covered"]:
         return done("FAIL", f"NOT FULLY COVERED: {total} tokens differ and only {len(cases)} cases were saved; {said}")
-    return done("PASS" if g["equal_pinned"] == len(cases) else "FAIL", f"{said}; all {total} differing tokens were saved")
+    return done("PASS" if g["equal_pinned"] == len(cases) else "FAIL", f"{said}; all {total} differing tokens were saved; {kernel}")
 
 
 def replay(a) -> int:
@@ -349,6 +391,31 @@ def replay(a) -> int:
     if not rows:
         raise SystemExit(f"no record of run {a.run} in {OUT}")
     return int(gate(rows[-1], a.cache)["gate"] != "PASS")
+
+
+def latest_gates(path: Path | None = None) -> dict:
+    """Per verify run: the latest verdict; a NOT RUN never hides a PASS or FAIL."""
+    path, gates = path or GATES, {}
+    for g in (map(json.loads, path.read_text().splitlines()) if path.exists() else ()):
+        if g.get("kind") == "e2e_verify_gate" and (g["gate"] != "NOT RUN" or gates.get(g["source_run"], g)["gate"] == "NOT RUN"):
+            gates[g["source_run"]] = g
+    return gates
+
+
+def series_gate(rows: list[dict], gates: dict) -> tuple[str, str]:
+    """
+    What the gates say about the timed runs of one series. A series is gated by its own verify runs of the arms in PINNED:
+      PASS   each of them has a passing gate            FAIL   one of them failed: its timings are not shown as a comparison
+      NONE   the series has no such verify run, or its gate was not run: the timings are measurements of a head that this
+             series did not check. Another series may have checked the same head; the report cannot know that.
+    """
+    runs = [r for r in rows if r.get("verify") and r["arm"] in PINNED]
+    got = [gates[r["run_id"]] for r in runs if r["run_id"] in gates]
+    if any(g["gate"] == "FAIL" for g in got):
+        return "FAIL", "GATE FAIL in this series (" + ", ".join(g["run_id"] for g in got if g["gate"] == "FAIL") + ")"
+    if runs and len(got) == len(runs) and all(g["gate"] == "PASS" for g in got):
+        return "PASS", "gated in this series: GATE PASS (" + ", ".join(g["run_id"] for g in got) + ")"
+    return "NONE", "NO PASSING GATE IN THIS SERIES: its timings are measurements, and a speed claim needs a gated series of the same head"
 
 
 def report(series: str | None) -> None:
@@ -362,6 +429,10 @@ def report(series: str | None) -> None:
           f"{r0.get('trace', TRACE.name)}, {r0['mode']} loop, concurrency {r0['concurrency']}, up to {r0['max_tokens'] or 'trace'} tokens")
     timed = [r for r in rows if not r["verify"]]
     arms = [x for x in ARMS if any(r["arm"] == x and r["valid"] for r in timed)]
+    gates = latest_gates()
+    verdict, said = series_gate(rows, gates)
+    if any(x in PINNED for x in arms) or verdict != "NONE":
+        print(said)
     print(f"{'arm':<17} {'runs':>4} {'TTFT p50':>9} {'TTFT p95':>9} {'TPOT p50':>9} {'TPOT p95':>9} {'step ms':>8} {'tok/s':>7} {'KV tokens':>10}   tokens from the arm's head")
     mid = {}
     for arm in arms:
@@ -373,6 +444,8 @@ def report(series: str | None) -> None:
         kv = sorted({r["kv_cache_tokens"] for r in sel if r.get("kv_cache_tokens")})
         if arm == "stock":
             used = ""
+        elif arm == "two-pass-draft":
+            used = "the draft model's head only; the target's tokens come from vLLM's own head"
         elif all(r.get("head_rows") is not None for r in sel):
             n_rows, n_tokens, fell = sum(r["head_rows"] for r in sel), sum(r["output_tokens"] for r in sel), sum(r["fallback_steps"] or 0 for r in sel)
             if any(r.get("spec_steps") for r in sel) and all(r["head_rows"] >= r["output_tokens"] for r in sel):
@@ -387,6 +460,9 @@ def report(series: str | None) -> None:
               f"{m['tokens_per_s']:>7.0f} {'/'.join(map(str, kv)) or 'n/a':>10}   {used}")
     for base, arm in [("stock", x) for x in arms if x != "stock"] + [("marlin-int4", "two-pass"), ("bf16-direct", "two-pass")]:
         if base in mid and arm in mid:
+            if verdict == "FAIL" and arm in PINNED:                    # a failed gate yields no speed number
+                print(f"{arm} against {base}: not compared, the gate of this series failed")
+                continue
             print(_compare(timed, mid, base, arm))
     if arms and min(len([r for r in timed if r["arm"] == arm and r["valid"]]) for arm in arms) < 2:
         print("  ONE run per arm: the run-to-run spread is unknown, so treat these changes as indications only")
@@ -411,10 +487,6 @@ def report(series: str | None) -> None:
             name = r["arm"] + (" verify" if r["verify"] else f" round {r['round']}")
             f = "" if r is ref else "{} / {} (p = {:.2f})".format(*score.flips(ref["wrong_ids"], r["wrong_ids"]))
             print(f"{name:<26} {r['correct']:>5} of {r['scored']:<4} {100 * r['correct'] / r['scored']:>6.1f}% {r['no_answer']:>10} {r['length_stops']:>13}   {f}")
-    gates = {}                                                       # per verify run: the latest verdict; a NOT RUN never hides a PASS or FAIL
-    for g in (map(json.loads, GATES.read_text().splitlines()) if GATES.exists() else ()):
-        if g.get("kind") == "e2e_verify_gate" and (g["gate"] != "NOT RUN" or gates.get(g["source_run"], g)["gate"] == "NOT RUN"):
-            gates[g["source_run"]] = g
     for r in rows:
         if r["verify"]:
             if r.get("verify_rows") is None:                         # records made before the counters were complete
@@ -424,6 +496,10 @@ def report(series: str | None) -> None:
             share = f" ({100 * r['verify_mismatches'] / r['verify_rows']:.4f}%)" if r["verify_rows"] else ""
             print(f"verify run ({r['arm']}): {r['verify_mismatches']} of {r['verify_rows']} compared tokens differ from vLLM's own head{share}")
             print(f"  compared: {_covered(r, 'verify_rows')}")
+            if r.get("kernel_verify_rows") is not None:
+                print(f"  pruned against the full kernel (same state, weights and batch): {r['kernel_verify_mismatches']} of "
+                      f"{r['kernel_verify_rows']} rows differ" + (f"; the draft model's head: {r['draft_kernel_mismatches']} rows differ"
+                                                                  if r.get("draft_kernel_mismatches") is not None else ""))
             g = gates.get(r["run_id"])
             if g:
                 print(f"  check B, the gate ({g['run_id']}): GATE {g['gate']}: {g['why']}")

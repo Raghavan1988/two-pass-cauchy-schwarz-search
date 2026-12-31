@@ -304,7 +304,7 @@ def spec_job(model: str, draft: str, tokens: int, requests: int, rounds: int, gi
     if step("head_check", ["tpc.bench.head_check", "--cache", cache], env, log):
         return keep({**collect(log), "error": "the head gate failed: nothing was timed"}, name)
     step("spec", ["tpc.e2e.run", "run", "--model", model, "--trace", "traces/gsm8k_heldout.jsonl", "--requests", str(requests), "--max-tokens", "512",
-                  "--rounds", str(rounds), "--arms", "stock,two-pass-target,two-pass", "--verify-arms", "two-pass,two-pass-target", "--cache", cache,
+                  "--rounds", str(rounds), "--arms", "stock,two-pass-target,two-pass-draft,two-pass", "--verify-arms", "two-pass,two-pass-target", "--cache", cache,
                   "--serve-args", SPEC % (draft, tokens)], env, log)
     hf_cache.commit()
     return keep(collect(log), name)

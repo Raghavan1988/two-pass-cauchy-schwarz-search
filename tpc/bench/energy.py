@@ -24,22 +24,31 @@ from statistics import median
 from tpc.bench.common import RESULTS
 
 
-def load(files: list[Path]) -> dict:
-    series = {}
+def load(files: list[Path]) -> tuple[dict, dict]:
+    """Timed, valid runs on mains per series, and every record per series (the verify runs are what the gates refer to)."""
+    series, every = {}, {}
     for f in files:
         for line in f.read_text().splitlines():
             r = json.loads(line)
+            if r.get("kind") == "e2e" and r.get("series"):
+                every.setdefault(r["series"], []).append(r)
             if r.get("kind") != "e2e" or r.get("verify") or not r.get("valid") or r.get("ac_online_min") == 0:
                 continue
             if r.get("power_w_mean") is None or not r.get("output_tokens") or not r.get("series"):
                 continue
             series.setdefault(r["series"], []).append(r)
-    return series
+    return series, every
 
 
 def report(a) -> None:
     files = [Path(f) for f in a.files.split(",")] if a.files else [RESULTS / "e2e.jsonl", *sorted((RESULTS / "cloud").glob("*/e2e.jsonl"))]
-    series = load([f for f in files if f.exists()])
+    from tpc.e2e.run import PINNED, latest_gates, series_gate
+
+    files = [f for f in files if f.exists()]
+    series, every = load(files)
+    gates = {}
+    for f in files:                                                  # the gate records lie next to each record file
+        gates.update(latest_gates(f.with_name("e2e_replay.jsonl")))
     for sid, recs in series.items():
         if a.series and sid != a.series:
             continue
@@ -49,10 +58,16 @@ def report(a) -> None:
             arms.setdefault(r["arm"], []).append((e / r["output_tokens"], e / r["correct"] if r.get("correct") else None, r["power_w_mean"], r["tokens_per_s"]))
         if "stock" not in arms or (len(arms) < 2 and not a.series):
             continue
+        verdict, said = series_gate(every[sid], gates)
+        if verdict == "FAIL":                                        # a failed gate yields no number
+            print(f"\n{sid}: {said}. No energy figures are printed for it.")
+            continue
         r0 = recs[0]
         spec = "draft model" if "speculative" in (r0.get("serve_args") or "") else "no draft model"
         print(f"\n{sid}  {r0['gpu_name']} ({r0['platform']})  {r0['model']}, {spec}  {r0.get('trace') or 'trace not recorded'}, {r0['requests']} requests, "
               f"concurrency {r0['concurrency']}")
+        if any(arm in PINNED for arm in arms):
+            print(said)
         print(f"{'head':<17}{'runs':>5}{'GPU watts':>11}{'tokens/s':>10}{'J per token':>13}{'range':>19}{'vs stock':>10}{'J per correct answer':>22}{'range':>17}{'vs stock':>10}")
         base = arms["stock"]
         bt, bc = median(v[0] for v in base), median(v[1] for v in base) if all(v[1] for v in base) else None
