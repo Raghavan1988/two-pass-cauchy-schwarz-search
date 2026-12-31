@@ -831,6 +831,30 @@ Recorded earlier, and again from the clone (the records of the right-hand column
   the same for all 1,024 searched questions, and the pruning shares agree to three digits
   (`retrieval-20261230-150347-c52088` against `retrieval-20261229-210423-9ec623`). The tensor comparisons were
   made by hand for the guide and have no record in `results/`.
+
+## 2026-12-30 — where a serving integration could still go
+
+No run. Read of the method, the roadmap, the vLLM plugin and the recorded serving and indexer results, then of the
+current vLLM and SGLang extension points.
+
+- The output head and greedy draft-model verification are already inside vLLM 0.35.0 (`tpc/head/plugin/`). A custom
+  logits processor in either engine sees a full vocabulary tensor, so it cannot host this search. SGLang can replace
+  the runner method that turns hidden states into a token (`sglang.srt.plugins.HookRegistry`), which is the same
+  kind of patch the vLLM plugin already is.
+- That port would repeat a measured ~5% step (`e2e-20261228-210622-0b84a9`, `e2e-20261229-135320-5a282e`,
+  `e2e-20261229-221927-13e4c5`). Of the speculative gain, verification alone is −1.9% and −2.2%; both heads are
+  −4.8% and −5.7%. SGLang already shortens the draft head approximately (FR-Spec, a quantized DSPARK projection).
+- The indexer is the step with no engine integration and no kernel. On captured Qwen rows a 6-bit first pass reads
+  0.507× the bytes of a BF16 scan (`indexerturned-20261229-195955-4bbdbd`), and vLLM's own QSA scorer has not been
+  pinned. SGLang's DSA indexers are the FP8, many-head shape, which the synthetic study lost on, and DoSA already
+  proposes certified indexer pruning there (SGLang pull request #44439; not checked as merged).
+- Decision recorded for this reading: stay on vLLM for the head. An indexer kernel, if the byte ceiling is accepted,
+  targets vLLM's Qwen QSA scorer after that scorer is pinned. No SGLang port until one of those two changes.
+- A first upstream contribution is not that kernel. vLLM 0.36.0 is current and the plugin is pinned to 0.35.0.
+  Screened heads are already proposed. The open match is the QSA top-k contract: [vLLM #55122](https://github.com/vllm-project/vllm/pull/55122)
+  is still open, and its author says tie order is a real kernel defect that their own census did not hit on
+  ordinary traffic. A test of the contract (no dropped candidate, lower index on a tie) is the piece this
+  repository can offer. No pull request was opened.
 - Of the 265 runs in `results/`, 53 now carry a clean commit id. Before this day it was one.
 
 ### Choices and slips
@@ -856,3 +880,127 @@ Recorded earlier, and again from the clone (the records of the right-hand column
 - `cloud/runpod_bootstrap.sh` and a full-tier run of the suite have still never been run.
 
 Tests: 788 passed, 4 skipped in the locked environment; 773 passed, 19 skipped in the CPU-only environment.
+
+## 2026-12-30 — pre-review audit of revision 29f5ae4
+
+Wrote the critical review and its PDF and appended the checks to the independent audit records (three review
+files in the repository root, which are not tracked). Reviewed the literature and relevant implementation code again.
+No implementation edits, new latency measurements, serving runs or cloud jobs.
+
+- Repository audit `audit-20261230-220450-630cad` covered 513 tracked files and 109 serving records. Recomputed
+  counts and medians agreed with the raw data. An initial audit assumed text was always present and stopped on
+  a missing field. The rerun identified 11 early runs without text and checked hashes and scored totals where
+  available. The pinned suite with CUDA gave 788 passed and 4 skipped, and the separate capture tests gave 5 passed.
+  Paired question resampling of captured outputs found a clearer GSM8K gain against uncalibrated INT4 than GPTQ.
+- Captured `review-20261230-220158-458a5d` found zero pruning differences on 14,386 Qwen3-4B states against the
+  full Triton BF16 rescore with lower-id ties. All 8 locally available serving disagreements matched the served
+  token, CPU tree and both kernel modes. The initial GPU probe could not see the device. GPU checks
+  succeeded with device access and the repository lock.
+- Synthetic failures retained. In `review-20261230-220158-458a5d` BF16 autocast produced id 0 instead of the
+  FP64 tree's FP32-rounded id 1 under both selection rules on CPU and CUDA. The CPU extension
+  `audit-20261230-220932-c49afa` reproduced the failure across all four reference paths. The audit also
+  distinguished identical texts from same-state comparisons on captured serving runs.
+- In the initial synthetic tiny-weight check the full call overwrote the floor before it was read. The first
+  line contains Python JSON's nonstandard `-Infinity`. Corrected rerun `review-20261230-220340-412768` saved
+  the floor first. All blocks were pruned and the kernel gave id 0 instead of the full Triton BF16 winner 16.
+  The same run's captured retrieval check matched the full kernel on all 1,024 queries. The two-group rotated
+  timing sample at batch one averaged 24.55 rescored blocks against 95.72 across the queries, a work comparison only.
+- Synthetic midpoint check `review-20261230-220606-735e27` found 159 of 2,048 tree versus full-kernel differences
+  with zero pruned versus full differences. On captured Qwen indexer tensors in the same run, all 1,920 rows
+  matched the full FP64 tree rounded to FP32, lower id first on ties. Emulating one-byte norms left the joint
+  6-bit modeled traffic ratio at 0.507 against a BF16 key scan.
+- The initial citation checker expected scalar series ids and the initial PDF check expected direct page links.
+  Both checks passed after accounting for series lists and named PDF destinations. The remaining priority is to
+  fix the numerical counterexamples and require verification coverage before publishing latency comparisons.
+
+## 2026-12-30 — review
+
+Added the executive assessment to the Markdown review and regenerated the PDF. Moved both formats and the
+independent audit records to the repository root with the requested label. Checked the links, cited run ids,
+PDF navigation and layout, and verified that the audit file has the same SHA-256 digest as before the move.
+No new experiments. The scope remains the 513 tracked files in `audit-20261230-220450-630cad`.
+
+## 2026-12-30 and 31 — the findings of the outside review: fixes, a stricter gate, and the runs again
+
+An outside review of 2026-12-30 found two wrong winners on synthetic inputs, gaps in the serving gate and a
+sampling error in the retrieval timings. All runs below are on the laptop on mains (`ac_online_min` = 1 in every
+timed record) unless they say Modal, from commits `d9f7d4e`, `0504c1d` and `783d955` with nothing uncommitted under
+the code paths. `docs/RESULTS.md`, section 7, has the tables.
+
+What changed in the code:
+
+- Head kernel: error norms and row norms in FP64 and rounded up; a head whose largest row norm is below 2⁻⁴⁰ is
+  refused; a row whose squared norm is outside 2⁻⁴⁰ to 2¹⁰⁰ takes the full scan and is counted; the block of the
+  first pass's leader is always re-scored. `ROUND`, `SLACK` and `BOUND_UP` are as they were.
+- PyTorch searches: the bound arithmetic switches autocast off. Stale weights, seed ids outside the candidates, a
+  batch below 1 and negative indexer gains are refused. A seed is scored once, so `n_exact` counts scores computed.
+- Serving gate: check C (every row against the unpruned kernel, target and draft head), coverage required, the
+  fingerprint of the head weights, the verify runs before any timed run, and reports that name the gate.
+- Adversarial suite: every row also unpruned, a surviving variant fails it, a family that scales weights and
+  queries together.
+- Retrieval benchmarks: every query timed once per pass in a new order each round, per-call p50, p95, p99 and
+  maximum, every corpus row searched, build time and extra storage recorded.
+- New serving arms `two-pass-draft` and `marlin-int4-draft`, a counter of accepted draft tokens, and the model
+  revision in serving records.
+- Tests: 853 passed and 4 skipped in the locked environment with the GPU, 816 and 41 in the CPU environment.
+
+What ran, and what it means:
+
+- `headcheck-20261230-225714-95c209`: GATE PASS, 0 pruning errors on 14,386 captured states, 11.0 of 9,496 blocks
+  re-scored on average, as before the fix. `headadv-20261230-225835-0b938a`: GATE PASS, 191,161 rows, 0 errors, all
+  7 weakened variants caught.
+- `headbench-20261230-225836-459f29`, batch 1 to 128: 3.39× over the BF16 head at batch 1, 2.98× at 16, 2.12× at
+  17, 1.95× at 32, 1.38× at 33, 1.30× at 48, 1.01× at 49, 1.00× at 64, 0.56× at 128. The lead is gone between 49
+  and 64 rows, and the cause is the first pass, which is loaded once per 16 rows. By the rule in `backlog.md` the
+  README now states the limit and a wider first pass is open work.
+- `e2e-20261230-233921-78cee4`, held-out latency, verify run first (GATE PASS, 0 of 28,922 tokens differ, pruning
+  changed 0 rows): two-pass −5.6% time per output token (17.037 to 16.077 ms), the calibrated INT4 head −6.1%
+  (16.001 ms), the plain BF16 control +0.1%. The first series repeats, and calibrated INT4 is 0.5% faster.
+- **A gate failed.** `e2e-20261231-004912-7cd35f`, the accuracy series on 1,119 questions: in the verify run 3 of
+  292,602 tokens differ from vLLM's head and one of them is not the tree scorer's token
+  (`e2egate-20261231-011439-46b961`, GATE FAIL). Pruning changed 0 of 292,602 rows. The score is 39.12500378 in
+  FP64, just above the midpoint of two BF16 values; the tree's FP32 sum is exactly the midpoint and rounds down
+  into a tie, the kernel's sum in its own order rounds up. So the kernel returned its own full scan's token and
+  that is not the tree's. No timed run was started, and the three-run accuracy comparison with the calibrated INT4
+  head is not made. The gate was not changed: which scorer the served head has to equal is the user's decision.
+- Speculative decoding with the draft-only arm, gates passed: laptop `e2e-20261230-235913-f18b4e` −1.6% (target
+  head), −3.1% (draft head), −4.9% (both); Modal L40S `e2e-20261231-065642-5d3d49` −2.2%, −3.7%, −5.7%. The two
+  effects nearly add up and the draft head is the larger. 2.40 of 3 draft tokens accepted per verification.
+- `e2e-20261231-012911-468eaf`, an approximate INT4 head on the draft model only: −3.1% against −3.2% for the
+  two-pass head, runs overlap; 2.39 against 2.40 accepted draft tokens; 3,924 of 119,832 draft tokens differ from
+  vLLM's. Not a win by the rule written before the run, and not a loss.
+- Retrieval over every query, gates passed. Laptop `turned-20261230-232626-b43bc3` and
+  `retrieval-20261230-233737-3712c1`: 858.7 µs for the 4-bit kernel against 2,950.1 µs (3.44×), 372.8 µs rotated
+  with two groups; the means of the sampled runs held, except that one stored group at batch 1 takes 502 µs over
+  all queries where the 20-query sample had given 307.5 µs. Against FAISS, laptop `faiss-20261230-232029-2c7bfc`:
+  3.54× and 5.41×, rotated 8.01× and 10.56×; Modal L40S `faiss-20261231-070249-2b94e9`: 3.86× and 4.27×, rotated
+  8.49× and 8.31×. With a new order per round (`turned-20261231-012129-a3d4b7`, `faiss-20261231-012526-3d0421`) the
+  rounds agree within 0.6%. The rotated index takes about 7 s to build against 0.8 s, and pays that back against
+  FAISS after about 2,600 queries.
+- `indexerturned-20261231-020257-7ac8fc`, with the seed scored once: 0.510× for the best plain first pass, 0.533×
+  rotated, 1.046, exact on 1,920 rows. Unchanged.
+
+Slips, kept:
+
+- The first laptop run of the rotated kernel (`turned-20261230-231339-53ad57`) ended with an out-of-memory error
+  while it timed each query alone: one CUDA graph per query kept its outputs. Its gate and mean records stay in the
+  file; the per-call timing now uses one graph over a fixed buffer.
+- The first run of the plain retrieval kernel pointed at a corpus file that is not in `cache/` and ended at once
+  with no record.
+- Commit `0504c1d` (the counter of accepted draft tokens) broke three plugin tests, because I had run only the
+  serving tests before committing it. Fixed in `8762550`. The serving series of that night ran on `0504c1d`; the
+  fault was in reading old counter files in the tests, not on the serving path.
+- `headcheck-20261230-224056-47d122` and `headadv-20261230-224225-290625` were made before the fixes were committed
+  and carry a `-dirty` id; the runs named above replace them.
+
+Not done:
+
+- The three-run accuracy series from a committed revision, for the reason above. From its two verify runs, one run
+  each: two-pass 1,026 of 1,119 correct, calibrated INT4 1,018; the INT4 head differs from vLLM's on 1,745 of
+  293,778 tokens.
+- A matched comparison with another screened head, a second model family, a workload limited by KV-cache memory,
+  a shuffled corpus with retrieval metrics, whole-system energy, SVAMP again. They are in `docs/ROADMAP.md`.
+- The energy table still rests on a series without a verify run of its own.
+
+Cloud: two Modal L40S jobs, `modal-faiss-l40s-20261230-225454` (1,330 s of steps) and
+`modal-spec-l40s-20261230-225539` (2,556 s of steps), about 65 minutes of GPU time together.
