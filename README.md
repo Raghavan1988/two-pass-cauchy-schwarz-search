@@ -77,8 +77,8 @@ index = LinearIndex(weights)           # [N, K] in BF16, FP16 or FP32; builds th
 found = index.search(queries, k=10)    # found.ids [M, 10]: the same ids as index.reference(queries, 10)
 ```
 
-[how-to-repro.md](how-to-repro.md) goes through every result: the command, the hardware and time it needs, and the
-record to compare with.
+[how-to-repro.md](how-to-repro.md) goes through every result, on your own NVIDIA GPU or on a rented one (Modal): the
+command, the time it needs and the record to compare with.
 
 ## Where things are
 
