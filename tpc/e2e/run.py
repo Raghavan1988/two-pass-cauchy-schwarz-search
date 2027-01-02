@@ -3,6 +3,8 @@ End-to-end latency and answer accuracy of vLLM 0.35.0 with different output head
 
   stock         vllm serve <model>                 the head vLLM ships: a full BF16 matmul over the vocabulary, then its sampler
   two-pass      the same with TPC_HEAD=1           tpc/head/plugin/ swaps in the Triton two-pass head for plain greedy batches
+  ladder        the same with TPC_HEAD=ladder       the two-pass head with a middle level (tpc/head/ladder.py): the same token,
+                                                   fewer BF16 rows on text where the first pass leaves many blocks. Gated as two-pass
   two-pass-target  the same with TPC_HEAD=two-pass-target, for runs with a draft model (--serve-args '--speculative-config ...'):
                                                    the two-pass head on the target model only; the draft model keeps vLLM's
                                                    head. `two-pass` replaces both, so the pair separates the two effects
@@ -14,6 +16,9 @@ End-to-end latency and answer accuracy of vLLM 0.35.0 with different output head
   marlin-int4-gptq  the same kernel over a calibrated 4-bit copy (GPTQ on captured hidden states, tpc/bench/int4_gptq.py):
                                                    the fair INT4 baseline. Still approximate. Needs --int4 or
                                                    cache/head_int4_gptq_<model>.pt
+  marlin-int4-gptq-mixed  the same again over a second calibrated copy, by default cache/head_int4_gptq_mixed_<model>.pt
+                                                   (--int4-mixed): one calibrated on states of several kinds of text, next to
+                                                   one calibrated on GSM8K alone. The pair shows what the calibration data does
   bf16-direct   the same with TPC_HEAD=bf16        control: the plain BF16 matmul and argmax through the same shortcut, to
                                                    separate what a kernel saves from what skipping vLLM's sampler saves
 
@@ -50,7 +55,10 @@ correctness and accuracy and are never timed. The answers of a verify run come f
 The gate runs on the CPU after the last server has stopped and the GPU lock and clock are released, so it cannot touch a timed
 run. Timed runs never compute a second head and never save cases: all of that sits behind TPC_HEAD_VERIFY=1 in the plugin.
 
-When the trace has reference answers, every run is also scored (tpc/e2e/score.py).
+When the trace has reference answers, every run is also scored (tpc/e2e/score.py) with the metric its items name: a number
+(right or wrong), a short answer (exact match and token F1) or a translation (chrF). Items with a `lang` field are also
+counted per language. --skip leaves out the first requests of a trace, for example those whose hidden states a calibrated
+head was fitted on.
 
     python -m tpc.e2e.run run --model Qwen/Qwen3-4B [--trace traces/gsm8k_200.jsonl] [--requests 64] [--concurrency 8] [--rounds 2]
                               [--max-tokens 256] [--arms stock,two-pass] [--verify | --verify-arms two-pass,marlin-int4]
@@ -80,10 +88,10 @@ from tpc.e2e import score
 
 OUT = RESULTS / "e2e.jsonl"
 TRACE = REPO / "traces" / "gsm8k_200.jsonl"
-HEAD = {"stock": None, "two-pass": "1", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4-draft": "marlin-int4-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
+HEAD = {"stock": None, "two-pass": "1", "ladder": "ladder", "two-pass-target": "two-pass-target", "two-pass-draft": "two-pass-draft", "marlin-int4-draft": "marlin-int4-draft", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "marlin-int4-gptq-mixed": "marlin-int4-gptq", "bf16-direct": "bf16"}   # arm -> TPC_HEAD
 ARMS = tuple(HEAD)
 DRAFT_ONLY = ("two-pass-draft", "marlin-int4-draft")                       # arms that change the draft model's head and leave the target's
-PINNED = ("two-pass", "two-pass-target")                                   # arms of the two-pass kernel: the gate applies to them
+PINNED = ("two-pass", "two-pass-target", "ladder")                                   # arms of the two-pass kernel: the gate applies to them
 GATES = RESULTS / "e2e_replay.jsonl"
 METRICS = (("tpot_ms_p50", "TPOT p50"), ("tpot_ms_p95", "TPOT p95"), ("ttft_ms_p50", "TTFT p50"), ("step_ms_median", "decode step"),
            ("tokens_per_s", "tokens/s"))
@@ -158,9 +166,11 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
     raw.mkdir(parents=True)
     stats, steps, log = raw / "head_stats.json", raw / "steps.jsonl", raw / "server.log"
     head = HEAD[arm]
-    int4 = (a.int4 or REPO / "cache" / f"head_int4_gptq_{a.model.split('/')[-1].lower()}.pt") if arm == "marlin-int4-gptq" else None
+    short = a.model.split("/")[-1].lower()
+    int4 = {"marlin-int4-gptq": a.int4 or REPO / "cache" / f"head_int4_gptq_{short}.pt",
+            "marlin-int4-gptq-mixed": a.int4_mixed or REPO / "cache" / f"head_int4_gptq_mixed_{short}.pt"}.get(arm)
     if int4 and not Path(int4).exists():
-        raise SystemExit(f"the marlin-int4-gptq arm needs {int4}: build it with python -m tpc.bench.int4_gptq")
+        raise SystemExit(f"the {arm} arm needs {int4}: build it with python -m tpc.bench.int4_gptq")
     with server.serving(a.model, a.port, log, head, stats, verify, steps, tuple(a.serve_args.split()) if a.serve_args else (),
                         a.max_model_len, a.gpu_memory, int4) as (url, startup_s):
         client.warm_up(url, items, min(len(items), a.concurrency))
@@ -172,14 +182,25 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
             t1, m1 = time.perf_counter(), time.monotonic()
         client.close_out(url)                                        # and again: the counters now cover every measured step
         time.sleep(1.0)
-    gold = {it["id"]: it["gold"] for it in items if it.get("gold") is not None}
+    gold = {it["id"]: it for it in items if it.get("gold") is not None}
+    metrics = sorted({it.get("metric", "number") for it in gold.values()})
     for r in recs:
         if r["id"] in gold:
-            r["answer"], r["correct"] = score.answer(r["text"]), score.correct(r["text"], gold[r["id"]])
+            it = gold[r["id"]]
+            r["metric"], r["lang"] = it.get("metric", "number"), it.get("lang")
+            if r["metric"] == "number":
+                r["answer"] = score.answer(r["text"])
+            r["score"], r["correct"] = score.grade(r["metric"], r["text"], it["gold"])
     with open(raw / "requests.jsonl", "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in recs)
     good = [r for r in recs if not r["error"] and r["ttft_ms"] is not None]
-    scored = [r for r in recs if "correct" in r]
+    scored = [r for r in recs if "score" in r]
+    by_lang = {}
+    for lang in sorted({r["lang"] for r in scored if r.get("lang")}):
+        sel = [r for r in scored if r["lang"] == lang]
+        by_lang[lang] = {"scored": len(sel), "correct": sum(bool(r["correct"]) for r in sel), "score_mean": sum(r["score"] for r in sel) / len(sel)}
+        if sel[0]["metric"] == "chrf":
+            by_lang[lang]["corpus_chrf"] = score.corpus_chrf([r["text"] for r in sel], [gold[r["id"]]["gold"] for r in sel])
     limit = {i["id"]: a.max_tokens or i.get("max_tokens") or 1 << 30 for i in items}       # the token limit each request ran under
     st = _stats(stats)
     window = {k: st[k] - (warm.get(k) or 0) if st.get(k) is not None else None
@@ -220,13 +241,17 @@ def one(a, arm: str, series: str, rnd: int, items: list[dict], trace: Path, veri
            "spec_request_steps": window["spec_request_steps"], "spec_accepted_drafts": window["spec_accepted_drafts"],
            "weights_fingerprint": st.get("weights_fingerprint"), "step_window": "measured requests only",
            "series_gate": series_gate,                                # verdict of this series' gate when the timed run started (None: no gate)
-           "scored": len(scored), "correct": sum(r["correct"] for r in scored), "no_answer": sum(r["answer"] is None for r in scored),
+           "scored": len(scored), "correct": sum(bool(r["correct"]) for r in scored),
+           "no_answer": sum(r["answer"] is None if r["metric"] == "number" else not r["text"].strip() for r in scored),
+           "metric": "+".join(metrics) or None, "score_mean": sum(r["score"] for r in scored) / len(scored) if scored else None,
+           "scores": {r["id"]: round(r["score"], 4) for r in scored} if metrics not in ([], ["number"]) else None,
+           "by_lang": by_lang or None, "skip": a.skip, "int4": Path(int4).name if int4 else None,
            "length_stops": sum(r["finish_reason"] == "length" for r in recs),
-           "stops_at_limit": sum(r["finish_reason"] == "stop" and r["completion_tokens"] >= limit.get(r["id"], 1 << 30) for r in recs), "wrong_ids": [r["id"] for r in scored if not r["correct"]],
+           "stops_at_limit": sum(r["finish_reason"] == "stop" and r["completion_tokens"] >= limit.get(r["id"], 1 << 30) for r in recs), "wrong_ids": [r["id"] for r in scored if r["correct"] is False],
            "answers": {r["id"]: r["text_sha256"] for r in recs}, **power, **environment()}
     append(OUT, rec)
     step = f"{rec['step_ms_median']:.3f}" if period else "n/a"
-    acc = f"  correct {rec['correct']}/{rec['scored']}" if scored else ""
+    acc = (f"  correct {rec['correct']}/{rec['scored']}" if metrics != ["chrf"] else "") + (f"  mean score {rec['score_mean']:.4f}" if metrics not in ([], ["number"]) else "") if scored else ""
     print(f"{rid} {'valid' if not why else 'INVALID: ' + '; '.join(why)}  TTFT p50 {rec.get('ttft_ms_p50', 0):.1f} ms  TPOT p50 {rec.get('tpot_ms_p50', 0):.3f} ms  "
           f"step {step} ms  {rec['tokens_per_s']:.0f} tok/s  KV {rec['kv_cache_tokens']}  head rows {rec['head_rows']} of {tokens} tokens, "
           f"fallbacks {rec['fallback_steps']}{acc}"
@@ -247,7 +272,9 @@ def run(a) -> int:
     if unknown:
         raise SystemExit(f"unknown arm(s) {unknown}: timed arms are {list(HEAD)}, verify arms are those except stock")
     series = run_id("e2e")
-    items = [json.loads(x) for x in trace.read_text().splitlines()][:a.requests]
+    items = [json.loads(x) for x in trace.read_text().splitlines()][a.skip:][:a.requests]
+    if not items:
+        raise SystemExit(f"no requests: {trace} has fewer than {a.skip + 1} lines")
     ok, checked, verdict = True, [], None
     if checks:                                                       # gate before speed: the verify runs and their gate come first
         with gpu_lock():
@@ -471,15 +498,16 @@ def report(series: str | None) -> None:
     if not rows:
         raise SystemExit(f"no records for {series}")
     r0 = rows[0]
+    skipped = f" after the first {r0['skip']}" if r0.get("skip") else ""
     print(f"\n{series}  {r0['gpu_name']} ({r0['platform']})  {r0['model']}  vLLM {r0['vllm']}  {r0['requests']} requests of "
-          f"{r0.get('trace', TRACE.name)}, {r0['mode']} loop, concurrency {r0['concurrency']}, up to {r0['max_tokens'] or 'trace'} tokens")
+          f"{r0.get('trace', TRACE.name)}{skipped}, {r0['mode']} loop, concurrency {r0['concurrency']}, up to {r0['max_tokens'] or 'trace'} tokens")
     timed = [r for r in rows if not r["verify"]]
     arms = [x for x in ARMS if any(r["arm"] == x and r["valid"] for r in timed)]
     gates = latest_gates()
     verdict, said = series_gate(rows, gates)
     if any(x in PINNED for x in arms) or verdict != "NONE":
         print(said)
-    print(f"{'arm':<17} {'runs':>4} {'TTFT p50':>9} {'TTFT p95':>9} {'TPOT p50':>9} {'TPOT p95':>9} {'step ms':>8} {'tok/s':>7} {'KV tokens':>10}   tokens from the arm's head")
+    print(f"{'arm':<22} {'runs':>4} {'TTFT p50':>9} {'TTFT p95':>9} {'TPOT p50':>9} {'TPOT p95':>9} {'step ms':>8} {'tok/s':>7} {'KV tokens':>10}   tokens from the arm's head")
     mid = {}
     for arm in arms:
         sel = [r for r in timed if r["arm"] == arm and r["valid"]]
@@ -508,9 +536,9 @@ def report(series: str | None) -> None:
                 used = f"{'every token' if full else 'NOT every token'} ({n_rows} head rows, {n_tokens} tokens), {fell} steps fell back"
         else:                                                         # records made before the counters were final
             used = f"at least {sum(r['two_pass_steps'] or 0 for r in sel)} steps, {sum(r['fallback_steps'] or 0 for r in sel)} fell back"
-        print(f"{arm:<17} {len(sel):>4} {m['ttft_ms_p50']:>9.1f} {m['ttft_ms_p95']:>9.1f} {m['tpot_ms_p50']:>9.3f} {m['tpot_ms_p95']:>9.3f} {step} "
+        print(f"{arm:<22} {len(sel):>4} {m['ttft_ms_p50']:>9.1f} {m['ttft_ms_p95']:>9.1f} {m['tpot_ms_p50']:>9.3f} {m['tpot_ms_p95']:>9.3f} {step} "
               f"{m['tokens_per_s']:>7.0f} {'/'.join(map(str, kv)) or 'n/a':>10}   {used}")
-    for base, arm in [("stock", x) for x in arms if x != "stock"] + [("marlin-int4", "two-pass"), ("bf16-direct", "two-pass")]:
+    for base, arm in [("stock", x) for x in arms if x != "stock"] + [("marlin-int4", "two-pass"), ("bf16-direct", "two-pass"), ("two-pass", "ladder")]:
         if base in mid and arm in mid:
             if verdict == "FAIL" and arm in PINNED:                    # a failed gate yields no speed number
                 print(f"{arm} against {base}: not compared, the gate of this series failed")
@@ -533,12 +561,29 @@ def report(series: str | None) -> None:
     graded = [r for r in rows if r.get("scored") and r["valid"]]
     if graded:
         ref = next((r for r in graded if r["arm"] == "stock"), graded[0])
-        print(f"answers scored against the reference number ({ref['scored']} questions; a text without a final 'Answer:' counts as wrong)")
-        print(f"{'run':<26} {'correct':>12} {'share':>7} {'no answer':>10} {'cut at limit':>13}   against {ref['arm']} round {ref['round']}: only it wrong / only this run wrong (sign test p)")
+        metric = ref.get("metric") or "number"
+        if metric == "number":
+            print(f"answers scored against the reference number ({ref['scored']} questions; a text without a final 'Answer:' counts as wrong)")
+        else:
+            print(f"answers scored against the reference ({ref['scored']} requests, metric {metric}: "
+                  + ("token F1 as the score, exact match as correct)" if metric == "qa" else "sentence chrF, 0 to 100; no right or wrong)"))
+        print(f"{'run':<33} {'correct':>12} {'share':>7} {'mean score':>11} {'no answer':>10} {'cut at limit':>13}   against {ref['arm']} round {ref['round']}: "
+              + ("only it wrong / only this run wrong (sign test p)" if metric != "chrf" else "requests that score lower / higher in this run (sign test p)"))
         for r in graded:
             name = r["arm"] + (" verify" if r["verify"] else f" round {r['round']}")
-            f = "" if r is ref else "{} / {} (p = {:.2f})".format(*score.flips(ref["wrong_ids"], r["wrong_ids"]))
-            print(f"{name:<26} {r['correct']:>5} of {r['scored']:<4} {100 * r['correct'] / r['scored']:>6.1f}% {r['no_answer']:>10} {r['length_stops']:>13}   {f}")
+            f = "" if r is ref else "{} / {} (p = {:.2f})".format(*(score.flips(ref["wrong_ids"], r["wrong_ids"]) if metric != "chrf" else score.moves(ref["scores"], r["scores"])))
+            mean_ = f"{r['score_mean']:>11.4f}" if r.get("score_mean") is not None else f"{'':>11}"
+            right = f"{r['correct']:>5} of {r['scored']:<4} {100 * r['correct'] / r['scored']:>6.1f}%" if metric != "chrf" else f"{'':>5}    {r['scored']:<4} {'':>7}"
+            print(f"{name:<33} {right} {mean_} {r['no_answer']:>10} {r['length_stops']:>13}   {f}")
+        langs = sorted({k for r in graded for k in (r.get("by_lang") or {})})
+        if langs:
+            per = lambda r, k: (r.get("by_lang") or {}).get(k)                                                   # noqa: E731
+            cell = lambda d: f"{'':>7}" if d is None else f"{d['corpus_chrf']:>7.2f}" if metric == "chrf" else f"{d['correct']:>7}"   # noqa: E731
+            print(f"per language: {'corpus chrF' if metric == 'chrf' else 'correct'}, of " + ", ".join(f"{k} {per(ref, k)['scored']}" for k in langs if per(ref, k)))
+            print(f"{'run':<33} " + " ".join(f"{k:>7}" for k in langs))
+            for r in graded:
+                name = r["arm"] + (" verify" if r["verify"] else f" round {r['round']}")
+                print(f"{name:<33} " + " ".join(cell(per(r, k)) for k in langs))
     for r in rows:
         if r["verify"]:
             if r.get("verify_rows") is None:                         # records made before the counters were complete
@@ -588,6 +633,8 @@ def main() -> None:
     p.add_argument("--verify", action="store_true", help="the same as --verify-arms two-pass")
     p.add_argument("--verify-arms", default="", help="arms that get one extra, untimed run with vLLM's own head alongside")
     p.add_argument("--int4", help="the calibrated 4-bit copy for the marlin-int4-gptq arm (default: cache/head_int4_gptq_<model>.pt)")
+    p.add_argument("--int4-mixed", help="the calibrated 4-bit copy for the marlin-int4-gptq-mixed arm (default: cache/head_int4_gptq_mixed_<model>.pt)")
+    p.add_argument("--skip", type=int, default=0, help="leave out the first requests of the trace (those a calibrated head was fitted on)")
     p.add_argument("--series", help="report: the id of a recorded series (default: the latest)")
     a = p.parse_args()
     if a.cmd == "report":
