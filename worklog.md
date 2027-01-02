@@ -1036,3 +1036,93 @@ Failed attempt, kept: `e2e-20261231-064746-4aa9fd` passed its two-pass gate (`e2
 no record after it. The system upgraded the NVIDIA driver at 06:48, during that run, and the gate records show a
 driver/library mismatch. That this ended the series is likely and was not confirmed. Check `systemctl list-timers
 'apt-daily*'` before a long run.
+
+## 2027-01-01 — Other kinds of text, and a ladder of precisions (two suggestions from an outside reader)
+
+Two suggestions came in: test the head away from English word problems, above all on other languages, next to a plain
+INT4 head; and go up in precision step by step (INT4, INT5, INT8, BF16) where the 4-bit pass leaves much. Laptop, mains in
+every timed record, driver 580.196.11, tree not committed (`5dc1eec-dirty`), clock not pinned. All tensors are captured
+from Qwen3-4B.
+
+What was built:
+
+- Traces with their build scripts: `mgsm_2750` (250 GSM8K test problems in 11 languages), `xquad_3570` (Arabic, Hindi,
+  Vietnamese), `flores_4048` (English into Hindi, Arabic, Chinese, German; from an open copy of FLORES-200, the official
+  one needs an approval) and `mbpp_257` (prompts only: model-written code is not run here).
+- `tpc/e2e/score.py` scores a short answer (exact match, token F1) and a translation (chrF, `sacrebleu==2.6.0` in
+  `requirements.lock`). `tpc/e2e/run.py` scores by the metric of the trace, counts per language, takes `--skip`, and has
+  the arm `marlin-int4-gptq-mixed`.
+- `tpc/bench/int4_gptq.py` fits a copy on several captures, each counting the same. `tpc/bench/states.py` takes `--trace`.
+- `tpc/bench/head_sets.py` (counts per set and language) and `tpc/bench/head_ladder.py` (the ladder as a work study,
+  and the time of each stage of the kernel that exists).
+
+Captures (first requests of each trace): 130,842 states of 550 MGSM requests, 18,829 of 1,200 XQuAD requests, 26,308 of
+400 FLORES requests, 10,572 of 128 MBPP prompts. The calibrated copy on the mix is `int4gptq-20270101-191317-2e19ab`:
+fitted on the first half of the questions of the five captures (99,186 states).
+
+What ran, and what it means:
+
+- `headsets-20270101-191344-641fbf`, GATE PASS: on all 200,937 rows of the five sets the two-pass head gives the token of
+  its own full scan. **The pruning does not carry over.** Blocks of 16 tokens re-scored per row, of 9,496: GSM8K mean 11.0
+  (p50 2, p99 159); MBPP 7.1; MGSM 226.6 (p50 6, p99 5,406; English 7.1, Chinese 22.8, Japanese 718.7, Swahili 629.8);
+  XQuAD 393.0 (Arabic 1,314.4); FLORES 1,299.5 (p50 44; into Arabic mean 5,374.4 and p50 6,487, into Hindi 190.7).
+- The same run, 4-bit copies on the held-out half of each set (float products of the copies, not the Marlin kernel), rows
+  with another token than the full scan: round to nearest 1.65% on GSM8K, 1.64% on MGSM, 3.08% on FLORES, 0.57% on
+  XQuAD, 0.60% on MBPP. Calibrated on GSM8K: 0.68%, 1.72%, 3.11%, 0.48%, 0.55%. Calibrated on the mix: 0.76%, 0.85%,
+  1.71%, 0.17%, 0.41%. By the rule written before the run (twice the GSM8K rate) the copy calibrated on GSM8K changes
+  more tokens on MGSM (2.53×) and FLORES (4.59×; into Arabic 7.23% of rows), where it is no better than rounding to
+  nearest. The mix wins back about half, and stays 2.24× on FLORES. Not on XQuAD and MBPP. These are tokens, not answers.
+- **Slower than the BF16 head on translation.** `headbench-20270101-192355-a9b768` (FLORES states, gate passed): 568.6 µs
+  against 1,466.3 µs at batch 1 (2.58×), 1,716.7 against 1,443.4 at batch 8 (0.84×), 2,333.2 against 1,484.8 at batch 16
+  (0.64×). `headbench-20270101-192810-eedc53` (MGSM states, gate passed): 2.91×, 1.95×, 1.40×. On GSM8K states it was
+  3.39×, 3.00×, 2.98×. vLLM's INT4 head takes 387 to 473 µs on both sets.
+- `headstages-20270101-191809-30b8de` and `headstages-20270101-193220-dad99d`, the kernel by stage: on GSM8K states the
+  first pass is 95 to 98% of the time at batch 1 to 128 (436.2 µs of which 428.1 at batch 1; 4,287.6 of which 4,088.5 at
+  batch 128). On FLORES states the second pass takes 143.5 of 570.5 µs at batch 1, 1,847.0 of 2,355.7 µs at batch 16
+  and 3,766.2 of 5,866.7 µs at batch 64. So the loss at large batches on GSM8K is the first pass, and the loss on
+  translation is the second pass.
+- `headladder-20270101-191609-e826a8`, GATE PASS (no winner lost, 1,024 rows each of GSM8K and MGSM, reference bounds, a
+  count of work and not a time). Tokens left for a native score, top-1: 7.9 after 4 bits, 1.9 after 5, 1.3 after 6, 1.1
+  after 8 on GSM8K; 300.0, 4.4, 1.5, 1.1 on MGSM. Top-20: 39,218, 886, 87, 29 on GSM8K; 66,600, 2,004, 145, 33 on MGSM.
+  Rows settled with no native score at all, top-1: 7.0%, 43.7%, 66.2%, 87.4% on GSM8K and 4.2%, 26.7%, 64.9%, 87.9% on
+  MGSM. Modelled bytes after the first pass at p99, read per block: 10.7× less on GSM8K, 15.4× less on MGSM. Both
+  thresholds written before the run are met (10× fewer tokens at top-20, 4× fewer bytes at p99 for top-1). A first pass of
+  5 bits alone leaves as few tokens as the ladder does after 5 bits: the width of the first pass and the ladder are two
+  ways to the same count, with different costs.
+- `e2e-20270101-193555-a49f17`: a trial of the changed harness on 24 FLORES requests, one run per arm. Not evidence.
+
+What it means together: the first suggestion found the limit of the head (text where many tokens score close to the
+best), and the second is the remedy the numbers ask for there. On GSM8K alone a ladder had nothing to win.
+
+### 2027-01-01, later — the middle level as a kernel (`tpc/head/ladder.py`)
+
+The thresholds were met, so the kernel was written the same evening: one level of four more bits per weight between the
+INT4 pass and the BF16 rows, in a file of its own. `tpc/head/kernel.py` is not changed. The derivation of the bound is
+`docs/METHOD.md`, section 10; `MID_S` = 0.0055 and `MID_T` = 0.002 are its two new constants. It does not raise the floor
+and does not skip the BF16 row of the winner.
+
+- `tests/test_ladder.py`: the bound encloses the native score in FP64 at nine input scales, a variant without error norms
+  is caught, and on a GPU the head equals the full scan and the two-pass head at batch 1 to 16.
+- `ladder-20270101-194727-96868b`, GATE PASS on all 200,937 captured rows of the five sets: 0 rows differ from the full
+  scan, 0 from the two-pass head. Blocks left for BF16 rows per row: 1.2 of the 11.0 the first pass leaves on GSM8K, 1.5
+  of 1,299.5 on FLORES, 1.2 of 226.6 on MGSM, 1.1 of 393.0 on XQuAD, 1.1 of 7.1 on MBPP.
+- The same run, time per call against the two-pass head, mains in every window. **It helps where the first pass leaves
+  much, costs 4 to 7% where it does not, and on translation at batch 16 it is still slower than the BF16 head.**
+  FLORES: 549.3 against 569.2 µs at batch 1, 1,253.7 against 1,717.0 at batch 8 (1.15× the BF16 head, where two-pass
+  was 0.84×), 1,718.5 against 2,339.7 at batch 16 (0.86× the BF16 head, was 0.63×). MGSM: 506.3 against 504.1, 691.9
+  against 741.2, 885.8 against 1,056.4 (1.67× the BF16 head, was 1.40×). XQuAD at batch 16: 976.8 against 1,269.5.
+  GSM8K: 455.0 against 436.3, 518.3 against 483.8, 549.9 against 524.3. MBPP: 450.8 against 431.5 at batch 1, level at 16.
+  The level itself is now the cost on translation: it decodes its codes with plain FP32 arithmetic, not on tensor cores.
+- `headadv-20270101-200951-262c4a` (`--impl tpc.head.ladder`): GATE PASS, 198,649 rows, every one
+  also unpruned, 0 errors, 0 certificate violations in either level, and all eleven broken variants caught. The first run
+  of the evening (`headadv-20270101-200713-c12fa1`, GATE FAIL) failed its gate for a reason in the suite, not in the kernel: the variant "scales of two groups swapped"
+  of the new level changed no token on any input set and survived. The suite now checks the level's arithmetic against
+  FP64 as it does the first pass's (`mid_rounding_over_allowance`: 0.0006 of the allowance for the kernel), and that
+  catches it. The suite on the unchanged two-pass kernel passes as before (`headadv-20270101-201115-5d7f63`, 191,161 rows).
+- The plugin has the mode `TPC_HEAD=ladder` and `tpc/e2e/run.py` the arm `ladder`, gated like `two-pass`. A trial on 64
+  FLORES requests, one run per arm, gates passed for both (`e2e-20270101-201115-1166fa`): two-pass
+  +2.2% time per output token against stock, ladder −2.2%. One run each: an indication, not a result.
+
+Slips, kept: the first start of the serving series (MGSM, 19:40) was stopped by hand after six minutes to test the kernel
+first and to give it an arm; it left a folder under `results/raw/` and no record. The first run of `tpc.bench.ladder`
+stopped after its first gate with a device error in the benchmark (states on the CPU), also without a timing record.
