@@ -6,6 +6,8 @@ nothing unless TPC_HEAD is set. tpc/e2e/server.py sets both.
   TPC_HEAD=1 (or two-pass)   the two-pass head: the token of the kernel's own pinned scorer. vLLM's matmul head adds in another
                              order and can round a near-tie the other way; verify runs count such tokens and replay each one
                              (docs/METHOD.md, "The serving gate")
+  TPC_HEAD=ladder            the two-pass head with a middle level of four more bits between its two passes (tpc/head/ladder.py):
+                             the same token, by the same full scan; fewer BF16 rows where the first pass leaves many blocks
   TPC_HEAD=two-pass-target   the same, but a draft model (speculative decoding) keeps vLLM's own head: separates the two effects
   TPC_HEAD=two-pass-draft    the other half: only the draft model's head is the two-pass head, the target keeps vLLM's own. With
                              the two arms above it shows whether the two effects add up
@@ -58,7 +60,7 @@ REPO = Path(__file__).resolve().parents[3]
 VLLM = "0.35.0"                   # the plugin replaces four methods of two internal classes: checked against this version only
 MAX_M = 64                        # rows per step the head's buffers hold; a larger step takes vLLM's own path
 EVERY = 200                       # steps between writes of the stats file in a timed run
-MODES = {"1": "two-pass", "two-pass": "two-pass", "two-pass-target": "two-pass", "two-pass-draft": "two-pass", "marlin-int4-draft": "marlin-int4", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
+MODES = {"1": "two-pass", "two-pass": "two-pass", "ladder": "two-pass", "two-pass-target": "two-pass", "two-pass-draft": "two-pass", "marlin-int4-draft": "marlin-int4", "marlin-int4": "marlin-int4", "marlin-int4-gptq": "marlin-int4-gptq", "bf16": "bf16"}
 CASES = 64                        # differing tokens saved for offline replay; no more are added once this many are held
 
 
@@ -193,7 +195,12 @@ def register() -> None:
     draft_too = asked != "two-pass-target" and (mode in ("two-pass", "bf16") or target_off)
 
     def build(w):
-        head = TwoPassHead(w, max_m=MAX_M) if mode == "two-pass" else Baseline(mode, w)
+        if asked == "ladder":                                       # the same head with a middle level: same full scan, same gate
+            from tpc.head.ladder import LadderHead
+
+            head = LadderHead(w, max_m=MAX_M)
+        else:
+            head = TwoPassHead(w, max_m=MAX_M) if mode == "two-pass" else Baseline(mode, w)
         for m in range(1, 18):                                      # compile every launch variant before serving
             head(torch.ones(m, w.shape[1], dtype=torch.bfloat16, device=w.device))
         return head
@@ -208,7 +215,7 @@ def register() -> None:
         if not target_off:
             with torch.inference_mode():
                 self._head = build(w.data)
-        self._head_stats = {"head": mode, "target_stock_steps": 0 if target_off else None, "two_pass_steps": 0, "two_pass_rows": 0, "fallback_steps": 0, "verify": verify,
+        self._head_stats = {"head": "ladder" if asked == "ladder" else mode, "target_stock_steps": 0 if target_off else None, "two_pass_steps": 0, "two_pass_rows": 0, "fallback_steps": 0, "verify": verify,
                             "verify_rows": 0 if verify else None, "verify_mismatches": 0 if verify else None,
                             "spec_steps": 0, "spec_rows": 0, "spec_struct_mismatches": 0 if verify else None,
                             "draft_head": False, "draft_traced_calls": 0, "draft_fallback_calls": 0,
