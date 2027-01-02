@@ -486,3 +486,68 @@ groups that are not stored, of the stored groups, or the residual is caught.
 **Measured** on queries and keys captured from Qwen4-35B-A3B (`indexerturned-20261229-195955-4bbdbd`, 1,920 rows):
 the same blocks as the native scan on every row in every setting, and 1.046× the bytes of the best plain first pass.
 The bound is sound and, on this indexer, of no use. [RESULTS.md](RESULTS.md), section 3, has the table.
+
+## 10. A middle level for the output head
+
+The Triton head (`tpc/head/kernel.py`) has two levels: INT4 for every token, BF16 rows for the blocks the INT4 bound
+leaves. On text where many tokens score close to the best one, that is hundreds or thousands of blocks per row, and
+their BF16 rows become most of the time. `tpc/head/ladder.py` puts one level between the two. It changes what is read,
+not what is returned: the native scorer, the floor, the tie rule and the rule "skip only on a certified `ub < floor`" are
+those of section 5, and `head(x, prune=False)` is the same full scan.
+
+**The code.** For token `i` and group `g` of 128 dimensions let `Q_ig` be the INT4 copy as stored (codes times the FP16
+scale `s_ig`). The middle level stores `R_ig = c · t_ig`: codes `c = round((W − Q) / t)` in [−8, 7] and an FP16 scale
+`t_ig`, chosen per group among `s / 16` and a few fractions of the largest residual by squared error. It also stores the
+norm `||W_ig − Q_ig − R_ig||`, computed in FP64 from the stored codes and scales and rounded up into one byte.
+
+**The score.** The first pass keeps its score `a_i` of every token. For a block that the first pass left, the middle level
+computes
+
+    mid_i = a_i + Σ_g t_ig · (x16_g · c_ig)
+
+in FP32, where `x16` is the FP16 copy of the hidden state that the first pass also reads.
+
+**The bound.** With `u = 2⁻²⁴`:
+
+    |x · W_i − mid_i| ≤ [ Σ_g (||W_ig − Q_ig − R_ig|| + MID_S · s_ig + MID_T · t_ig) · ||x16_g||
+                          + (SLACK · ||x|| + ||x − x16||) · ||W_i|| ] · BOUND_UP
+
+Term by term:
+
+1. *Quantization.* `x16 · W_i − x16 · (Q_i + R_i) = Σ_g x16_g · (W − Q − R)_ig`, at most `Σ_g ||x16_g|| · ||W_ig − Q_ig − R_ig||`
+   by Cauchy–Schwarz per group. The norm is measured, so a group whose residual does not fit 4 bits (the INT4 copy clipped
+   an outlier) makes the bound of that token wide and never wrong.
+2. *The kept score.* `a_i` differs from `x16 · Q_i` by at most `ROUND · Σ_g s_ig ||x16_g||`: that is the first pass's own
+   allowance (`ROUND` = 0.005, derived in `tpc/head/kernel.py`), and the stored value is the one that allowance is about.
+3. *The residual dot.* A product of an FP16 value (11 significant bits) and a code of magnitude at most 8 is exact in FP32.
+   A sum of 128 such products in any order is off by at most `127 u · Σ|x c| ≤ 127 u · 8 · √128 · ||x16_g||` = 6.9·10⁻⁴
+   `||x16_g||`. The product with `t_ig` adds one rounding, `u · 8 √128 · t_ig ||x16_g||`.
+4. *Adding the terms up.* `mid_i` is formed by `G ≤ 31` additions. Each is off by at most `u` times its partial sum, and a
+   partial sum is at most `|a_i| + Σ_g |term_g| ≤ Σ_g 7 √128 · s_ig ||x16_g|| + Σ_g 8 √128 · t_ig ||x16_g||` plus the
+   errors already counted. That is `31 · 79.2 u` = 1.5·10⁻⁴ per `s_ig ||x16_g||` and `31 · 90.5 u` = 1.7·10⁻⁴ per
+   `t_ig ||x16_g||`. The last addition, of the bound to the score, is one more of the same kind.
+5. So the rounding is within `(0.005 + 1.5·10⁻⁴ + 5·10⁻⁶) · s_ig ||x16_g||` and `(6.9 + 0.05 + 1.7 + 0.05)·10⁻⁴ · t_ig ||x16_g||`.
+   `MID_S` = 0.0055 and `MID_T` = 0.002 cover both, with room for the second-order terms.
+6. *The last column* is unchanged: `x − x16` is what the FP16 copy lost, and `SLACK` covers the FP32 sum of the native score
+   that the comparison is finally about.
+7. *`BOUND_UP`.* The bound is a plain FP32 sum of 32 non-negative products, with one more product per term that converts
+   the row's norms to the unit of this level's error bytes (a ratio rounded up when the copy is built). About 70 roundings
+   of relative size `u` can make it too small by 4·10⁻⁶ of its value. The first pass's factor of 1.003 is kept.
+
+A block's upper bound becomes the smaller of what it was and `max_i (mid_i + bound_i)` over its 16 tokens. The comparison
+that picks the smaller is false for a NaN, so a NaN leaves the first bound in place. Rows outside the supported range of
+section 5 have an infinite bound in both levels and are scanned whole. Values that underflow in the products above are
+below 2⁻¹⁴⁹ each, far under the smallest value the last column can take inside the supported range (about 10⁻²⁴).
+
+**What it does not do.** It does not raise the floor from lower bounds, and it does not settle a winner without a BF16
+row: the seed already costs one, and the work study found that step worth little for a greedy head
+(`headladder-20270101-191609-e826a8`). It stores 4 bits or nothing, as the first pass does.
+
+**Cost.** `N · K / 2` bytes of codes, `N · (2 G + 32)` bytes of scales and error norms, and 4 bytes per token and batch row
+for the kept scores. A block costs the level about a quarter of the bytes of its BF16 rows.
+
+**Checks.** `tests/test_ladder.py` (the bound in FP64 on the CPU, including a variant without error norms that must be
+caught), `python -m tpc.bench.ladder run` (gate on every captured row against the full scan and against the two-pass
+head, then work and time) and `python -m tpc.bench.head_adversarial --impl tpc.head.ladder` (the suite of the two-pass
+head, inputs built from this level's own rounding error, the upper bounds after the level against FP64, and five broken
+variants of the level).
