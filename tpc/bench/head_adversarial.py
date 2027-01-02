@@ -255,7 +255,7 @@ def seed_floor(st, mod, gen, mutate, rows=32768):
 ARITHMETIC = ("max_screen_rounding_over_allowance", "max_ub_shortfall_over_allowance", "max_ub_excess_over_allowance")
 
 
-def tightness(st, name, mod, head, w32, q32, s_tok, xs):
+def tightness(st, name, mod, head, w32, q32, s_tok, xs, qr32=None):
     """
     FP64 check of the certificate itself: ub >= true score for every block, and how much of the bound real errors use. Then three
     checks of the kernel's arithmetic against FP64 on the true quantized weights, each as a fraction of what is allowed (< 1 passes):
@@ -265,17 +265,32 @@ def tightness(st, name, mod, head, w32, q32, s_tok, xs):
       excess     how far ub lies above screen + bound. The safe side, but it costs rescoring: at most the ROUND allowance plus
                  what BOUND_UP adds on purpose (and TF32 rounding a norm up)
     One two-sided number, |ub - (screen + bound)|, cannot tell the safe side from the unsafe one: hence shortfall and excess.
+
+    A head with a middle level (tpc/head/ladder.py: it has `mid`) is checked twice. With the level off, everything above is
+    about its first pass. With the level on, the upper bounds it leaves are checked against FP64 again
+    (`mid_certificate_violations`), and that it lowered bounds only (`mid_raised`). With `qr32`, the weights that level scores
+    with (Q + R), its arithmetic is checked as the first pass's is: every bound it lowered against score + bound in FP64, as a
+    fraction of its rounding allowances MID_S and MID_T (`mid_rounding_over_allowance`, < 1 passes).
     """
     h, n, g = head.h, head.n, head.g
     e8 = h.e[:n].double()
     t = {"rows": 0, "blocks_checked": 0, "certificate_violations": 0, "max_bound_used": 0.0, "p999_bound_used": 0.0,
          "min_margin_over_bound": 1e9, "max_screen_rounding_over_allowance": 0.0, "max_ub_shortfall_over_allowance": -1e9,
          "max_ub_excess_over_allowance": -1e9, "max_ub_excess_over_bound": -1e9}
+    with_mid = bool(getattr(head, "mid", False))
+    if with_mid:
+        t.update(mid_blocks_lowered=0, mid_certificate_violations=0, mid_raised=0, mid_min_margin=1e9)
+        if qr32 is not None:
+            t["mid_rounding_over_allowance"] = 0.0
+            e2 = head.m.e[:n].double()
+            t_tok = head.m.t.double()
     up = getattr(mod, "BOUND_UP", 1.0)
     tiles, bn = head.tiles, head.block_n
     used = []
     for x in xs.split(16):
         m = len(x)
+        if with_mid:
+            head.mid = False
         head(x)
         ub_k, norm = head.ub[:m].double(), head.norm[:m].double()
         x64 = x.double()
@@ -300,6 +315,20 @@ def tightness(st, name, mod, head, w32, q32, s_tok, xs):
         over = blk(allow + (up * (1 + 2.0**-10) - 1) * bound)
         t["max_ub_excess_over_allowance"] = max(t["max_ub_excess_over_allowance"], float((diff / over.clamp_min(1e-300)).max()))
         t["max_ub_excess_over_bound"] = max(t["max_ub_excess_over_bound"], float((diff / blk(bound).clamp_min(1e-300)).max()))
+        if with_mid:
+            head.mid = True
+            head(x)
+            ub_m = head.ub[:m].double()
+            t["mid_blocks_lowered"] += int((ub_m < ub_k).sum())
+            t["mid_raised"] += int((ub_m > ub_k).sum())
+            t["mid_certificate_violations"] += int((ub_m - blk(true) < 0).sum())
+            t["mid_min_margin"] = min(t["mid_min_margin"], float((ub_m - blk(true)).min()))
+            if qr32 is not None and bool((ub_m < ub_k).any()):
+                sqr = torch.cat([x64 @ qr32[a:a + 32768].double().t() for a in range(0, n, 32768)], 1)
+                bound2 = ((norm * head.m.ratio.double()) @ e2.t()) * up
+                allow2 = xg @ (mod.MID_S * s_tok.double() + mod.MID_T * t_tok).t() + 1e-5 * bound2   # the allowances, and FP32 sums of the bound
+                off = (ub_m - blk(sqr + bound2)).abs() / blk(allow2).clamp_min(1e-300)
+                t["mid_rounding_over_allowance"] = max(t["mid_rounding_over_allowance"], float(off[ub_m < ub_k].max()))
         t["rows"] += m
     t["p999_bound_used"] = float(torch.quantile(torch.cat(used), 0.999))
     st[name] = t
@@ -348,10 +377,30 @@ def repeatable(st, head, h):
     st["repeatable"] = {"50 repeats identical": bool(same), "CUDA graph replay equals eager": bool(ok)}
 
 
+def mutants_mid(st, mod, head, w32, ar, sets, screen):
+    """Broken variants of the middle level of tpc/head/ladder.py: each must give a wrong token on some input set, or put the
+    level's arithmetic outside its allowance in the FP64 check. `screen` = (q32, s_tok, xs, qr32)."""
+    g, m = head.g, head.m
+    cols = torch.arange(32, device="cuda") < g
+    scaled = lambda f: torch.where(cols, (m.e.float() * f).floor().to(torch.uint8), m.e)        # noqa: E731
+    swapped = m.t.clone()
+    swapped[:, g // 2], swapped[:, g // 2 - 1] = m.t[:, g // 2 - 1], m.t[:, g // 2]
+    shifted = torch.roll(m.r, 1, 0)
+    for name, change in [("middle level: error norms zero", {"e": scaled(0.0)}), ("middle level: error norms halved", {"e": scaled(0.5)}),
+                         ("middle level: scales of two groups swapped", {"t": swapped}), ("middle level: another token's residual", {"r": shifted}),
+                         ("middle level: change of unit lost", {"ratio": m.ratio * 0.25})]:
+        mh = copy.copy(head)
+        mh.m = dataclasses.replace(m, **change)
+        row = st.setdefault("mutants", {}).setdefault(name, {})
+        for label, xs in sets.items():
+            row[label] = sum(int((mh(x).long() != ref_tokens(x, w32, ar)).sum()) for x in xs.split(32))
+        row["screen error / allowance"] = round(tightness({}, "m", mod, mh, w32, *screen[:3], qr32=screen[3])["mid_rounding_over_allowance"], 3)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--cache", required=True, help="states file of tpc.bench.states; the suite needs at least 1,505 states")
-    p.add_argument("--impl", default="tpc.head.kernel", help="module with TwoPassHead, unpack, SUB and GROUP; this repository has one")
+    p.add_argument("--impl", default="tpc.head.kernel", help="module with TwoPassHead, unpack, SUB and GROUP: tpc.head.kernel, or tpc.head.ladder for the head with a middle level")
     p.add_argument("--out", default=str(RESULTS / "head_adversarial.jsonl"), help="the record file")
     p.add_argument("--skip-mutants", action="store_true")
     p.add_argument("--sampled", action="store_true", help="run unpruned on some batches only (faster; not the release suite)")
@@ -398,6 +447,20 @@ def main() -> None:
             mutants(st, mod, head, w32, ar, {"real": h[::11], "error vectors": err[:1536].to(BF), "near-ties": ties[::4],
                                              "real x 2^20": (sub.float() * 2.0**20).to(BF), "real x 2^-26": (sub.float() * 2.0**-26).to(BF)},
                     screen=(q32, s_tok, h[::840]))
+        if hasattr(head, "mid"):                                       # the middle level of tpc/head/ladder.py: its own tight inputs and mutants
+            qr32 = mod.unpack_mid(head.h, head.m, dtype=torch.float32)
+            err2, other2 = (w32[tok] - qr32[tok]) * 32768, (w32[tok.flip(0)] - qr32[tok.flip(0)]) * 32768
+            mixed = err2 + h[torch.arange(3072, device=h.device) % len(h)].float() / 64
+            for name, x in [("middle level: error vector +e", err2), ("middle level: error vector -e", -err2),
+                            ("middle level: error vector e_i - e_j", err2 - other2), ("middle level: error vector + real/64", mixed)]:
+                attack(st, name, head, w32, ar, x.to(BF), [64, 16, 5], every=8)
+            tightness(st, "bound, middle-level error vectors", mod, head, w32, q32, s_tok, err2[:512].to(BF), qr32=qr32)
+            tightness(st, "bound, middle level on real states", mod, head, w32, q32, s_tok, h[::211], qr32=qr32)
+            if not a.skip_mutants:
+                mutants_mid(st, mod, head, w32, ar, {"real": h[::11], "error vectors": err[:1536].to(BF), "middle-level error vectors": err2[:1536].to(BF),
+                                                     "middle-level error + real/64": mixed[:1536].to(BF), "near-ties": ties[::4]},
+                            screen=(q32, s_tok, h[::840], qr32))
+            del qr32
         repeatable(st, head, h)
         del q32, head
         torch.cuda.empty_cache()
@@ -427,13 +490,14 @@ def main() -> None:
     fams = {k_: v for k_, v in st.items() if isinstance(v, dict) and "prune_errors" in v}
     rows, unpruned = sum(v["rows"] for v in fams.values()), sum(v.get("unpruned_rows", v["rows"]) for v in fams.values())
     errors, invalid = sum(v["prune_errors"] for v in fams.values()), sum(v["invalid_ids"] for v in fams.values()) + st["non-finite rows"]["invalid_ids"]
-    viol = sum(v["certificate_violations"] for k_, v in st.items() if k_.startswith("bound,"))
+    viol = sum(v["certificate_violations"] + v.get("mid_certificate_violations", 0) + v.get("mid_raised", 0) for k_, v in st.items() if k_.startswith("bound,"))
     for v in st.get("mutants", {}).values():
         v["killed"] = any(c > 0 for k_, c in v.items() if k_ != "screen error / allowance") or v.get("screen error / allowance", 0) > 1
     survived = [m for m, v in st.get("mutants", {}).items() if not v["killed"]]
     for name, v in st.items():
         print(f"  {name}: {json.dumps({a_: b_ for a_, b_ in v.items() if a_ != 'examples'})}")
-    screen_ok = all(v[c] < 1 for k_, v in st.items() if k_.startswith("bound,") for c in ARITHMETIC)
+    screen_ok = all(v[c] < 1 for k_, v in st.items() if k_.startswith("bound,") for c in ARITHMETIC) \
+        and all(v.get("mid_rounding_over_allowance", 0) < 1 for k_, v in st.items() if k_.startswith("bound,"))
     domain = st.get("weights and queries scaled together", {})
     ok = not errors and not invalid and not viol and screen_ok and not st["non-finite rows"]["other_rows_wrong"] and not st["synthetic heads"]["tie_wrong"] \
         and all(st["repeatable"].values()) and not survived and not domain.get("outside_not_scanned") and not domain.get("refused_in_range") \
