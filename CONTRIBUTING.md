@@ -129,6 +129,8 @@ tpc/bench/head_check.py    correctness gate of the Triton head
 tpc/bench/head_adversarial.py  adversarial suite for the Triton head
 tpc/bench/head.py          head latency
 tpc/bench/head_bits.py     work study: could the head's first pass read less? (work counts; only `turn` is timed)
+tpc/bench/head_sets.py     the head on states from several kinds of text: gate, work, and tokens 4-bit heads change (counts, no time)
+tpc/bench/head_ladder.py   work study of levels between the first pass and the BF16 rows; `stages` times the existing kernel's stages
 tpc/bench/int4_gptq.py     a calibrated INT4 copy of a head, the baseline for the approximate INT4 arm
 tpc/bench/spec.py          speculative verification: step time and seed study
 tpc/bench/indexer.py       indexer pruning study (synthetic, or --capture for captured tensors)
