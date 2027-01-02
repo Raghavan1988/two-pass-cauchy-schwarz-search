@@ -33,3 +33,6 @@ results/raw/**/server.log
 
 # Suite step logs can contain local paths; the JSONL records are the evidence
 results/suite/
+
+# Local notes
+local_notes/
