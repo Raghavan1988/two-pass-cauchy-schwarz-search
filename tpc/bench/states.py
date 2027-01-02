@@ -6,9 +6,11 @@ The model answers the trace's questions greedily through Hugging Face transforme
 run once more without padding, so every state is the one an unbatched forward pass produces.
 
     python -m tpc.bench.states --model Qwen/Qwen3-4B --out cache/states_qwen3-4b.pt [--questions 64] [--max-new-tokens 256]
+    python -m tpc.bench.states --trace traces/mgsm_2750.jsonl --questions 550 --out cache/states_qwen3-4b_mgsm.pt
 
 The file holds  h [T, K] bf16,  w [N, K] bf16,  next [T] token ids,  seq [T] question index (consecutive rows of one
-question are consecutive positions, which the speculative-verification study needs), and  src, a description.
+question are consecutive positions, which the speculative-verification study needs),  ids, the trace id of every question (seq
+indexes it; tpc/bench/head_sets.py groups rows by it), and  src, a description.
 Captured tensors stay local: cache/ is git-ignored.
 """
 from __future__ import annotations
@@ -57,7 +59,7 @@ def capture(model_name: str, questions: int, max_new_tokens: int, batch: int, tr
     h = torch.cat(hs)
     src = f"{model_name}, {len(hs)} questions of {trace.name}, greedy, up to {max_new_tokens} new tokens"
     print(f"{src}: {tuple(h.shape)} states, head {tuple(w.shape)} {w.dtype}; unpadded argmax equals the generated token at {agree / len(h):.2%} of positions")
-    return {"h": h, "w": w.cpu().clone(), "next": torch.cat(nxt), "seq": torch.cat(seq), "src": src}
+    return {"h": h, "w": w.cpu().clone(), "next": torch.cat(nxt), "seq": torch.cat(seq), "ids": [i["id"] for i in items], "src": src}
 
 
 def load_states(cache: str, device: str = "cuda"):
@@ -73,10 +75,11 @@ def main() -> None:
     p.add_argument("--questions", type=int, default=64)
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--trace", default=str(TRACE), help="the request trace whose first --questions requests the model answers")
     a = p.parse_args()
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     with gpu_lock(), torch.inference_mode():
-        torch.save(capture(a.model, a.questions, a.max_new_tokens, a.batch), a.out)
+        torch.save(capture(a.model, a.questions, a.max_new_tokens, a.batch, Path(a.trace)), a.out)
 
 
 if __name__ == "__main__":
